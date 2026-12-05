@@ -1,0 +1,148 @@
+// 政令拟办与政令记录，挂载到 #decreeDock。两步提交：POST /api/decrees，再 POST /api/decrees/:id/confirm。
+(() => {
+  const KEY = 'decreeDock.v1';
+  const LABEL = { boost_industrial_output: '提高工业产出', ensure_food_supply: '保障粮食供应', stabilize_finance: '稳定财政', raise_employment: '促进就业', max_tax_rate: '税率上限', max_fiscal_spend: '财政支出上限', min_food_budget: '粮食预算下限', forbid_action: '禁止动作' };
+  const UNIT = { max_tax_rate: '%', max_fiscal_spend: '预算单位', min_food_budget: '预算单位' };
+  const STATUS = { draft: '草案', queued: '排队待生效', active: '生效中', expired: '已期满', repealed: '已废止' };
+  const DEF = { goal_types: ['boost_industrial_output', 'ensure_food_supply', 'stabilize_finance', 'raise_employment'], hard_constraint_types: ['max_tax_rate', 'max_fiscal_spend', 'min_food_budget', 'forbid_action'], action_types: [] };
+  const CSS = `
+.dd{background:#fbf9f1;border:1px solid #d9d3c0;padding:0 22px;color:#2a2a24;font:14px/1.6 "Songti SC",STSong,SimSun,"Noto Serif CJK SC",serif}.dd *{box-sizing:border-box}
+.dd-h{display:flex;align-items:center;gap:14px;padding:12px 0}.dd-c .dd-h{padding:7px 0}.dd-t{margin:0;font-size:20px;font-weight:700;letter-spacing:.04em}.dd-c .dd-t{font-size:16px}
+.dd-n{font:12px ui-monospace,Consolas,monospace;color:#7a7566}.dd-h .dd-n{margin-left:auto;color:#6b2c2c}
+.dd-ta,.dd-in{background:#f1eee4;border:1px solid #d9d3c0;border-radius:2px;color:inherit;font:inherit;padding:8px 12px}.dd-ta{width:100%;min-height:64px;resize:vertical}.dd-in{width:130px;padding:3px 8px}
+.dd-row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:12px}
+.dd-btn{padding:7px 22px;border:1px solid #9fb09a;background:#e6ebd9;color:#1f4d3d;font:inherit;font-weight:700;cursor:pointer}.dd-btn.p{background:#6b2c2c;border-color:#6b2c2c;color:#fff}
+.dd button:disabled{opacity:.5;cursor:default}.dd-l{margin:14px 0 6px;font-size:12px;font-weight:700;letter-spacing:.2em;color:#6b2c2c}
+.dd-tg{padding:2px 10px;border:1px solid #d9d3c0;background:none;color:#6b2c2c;font-family:inherit;font-size:12px;cursor:pointer}
+.dd-chip{display:inline-flex;align-items:center;gap:6px;margin:0 8px 6px 0;padding:2px 10px;border:1px solid #d9d3c0;cursor:pointer}.dd-chip:has(input:checked){background:#e6ebd9;border-color:#9fb09a;color:#1f4d3d}
+.dd-cr{display:flex;align-items:center;gap:10px;margin-bottom:6px}.dd-cr .dd-chip{width:160px;margin:0}
+.dd-raw{margin:0;padding:8px 12px;border-left:3px solid #b8955a;background:#f6f2e4}.dd-msg{margin:10px 0 0;font-size:13px}.dd-msg.e{color:#a03a2c}.dd-msg.o{color:#1f4d3d}.dd-msg.w{color:#8a6a2c}
+.dd-b{padding-bottom:16px}.dd-li{list-style:none;margin:0;padding:0;max-height:220px;overflow:auto}
+.dd-it{display:grid;grid-template-columns:auto 1fr auto;gap:12px;align-items:baseline;padding:8px 0;border-top:1px solid #e6e1d0}.dd-id{font:12px ui-monospace,Consolas,monospace;color:#7a7566}
+.dd-tx{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.dd-pill{padding:0 8px;font-size:12px;background:#ebe8dc;color:#7a7566;white-space:nowrap}.dd-s-active{background:#dfe8dc;color:#1f4d3d}.dd-s-queued{background:#f1e6cc;color:#8a6a2c}.dd-s-draft,.dd-s-repealed{background:#f0e4df;color:#6b2c2c}`;
+  const key = x => (typeof x === 'string' ? x : x && (x.id || x.type || x.name || x.key));
+  const nm = x => (x && x.label) || LABEL[key(x)] || key(x);
+  const h = (tag, attrs, ...kids) => {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) k.startsWith('on') ? el.addEventListener(k.slice(2), v) : v !== false && v != null && el.setAttribute(k, v === true ? '' : v);
+    el.append(...kids.flat().filter(x => x != null && x !== false));
+    return el;
+  };
+  const M = { open: true, text: '', draft: null, dict: null, skip: [], list: [], paused: false, live: false, busy: false, msg: null };
+  try { Object.assign(M, JSON.parse(localStorage.getItem(KEY)) || {}, { list: [], live: false, busy: false, msg: null }); } catch (_) {}
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify({ open: M.open, text: M.text, draft: M.draft, dict: M.dict, skip: M.skip })); } catch (_) {} };
+  const pick = k => (M.dict && Array.isArray(M.dict[k]) && M.dict[k].length ? M.dict[k] : DEF[k]);
+  const say = (k, s) => { M.msg = { k, s }; };
+  const bad = s => { say('e', s); drawForm(); };
+  const root = h('section', { class: 'dd' }), head = h('div', { class: 'dd-h' }), form = h('div'), recs = h('div'), body = h('div', { class: 'dd-b' }, form, recs);
+  root.append(head, body);
+  const post = async (path, body) => {
+    const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }), j = await r.json().catch(() => ({}));
+    if (!r.ok || j.ok === false) throw Object.assign(new Error(String(j.error || j.reason || j.message || `请求失败（HTTP ${r.status}）`)), { status: r.status });
+    return j;
+  };
+  const call = async fn => {
+    if (M.busy) return;
+    M.busy = true; M.msg = null; drawForm();
+    try { await fn(); } catch (e) { if (e.status === 404) M.draft = null; say('e', e.status === 404 ? '草案已不存在（可能已重新开局），请重新拟办。' : e.message); }
+    M.busy = false; save(); draw(true);
+    window.dispatchEvent(new CustomEvent('game-refresh'));
+  };
+  const create = () => {
+    const text = M.text.trim();
+    if (!text) return bad('请先输入政令原文。');
+    call(async () => {
+      const { decree, registered_dictionary: dict } = await post('/api/decrees', { text });
+      M.draft = { id: decree.id, raw_text: decree.raw_text || text, goals: [], cons: {}, days: 90, seen: false };
+      M.dict = dict || M.dict; M.text = '';
+      say('o', `草案 ${decree.id} 已生成，请选择解释后确认。`);
+    });
+  };
+  const submit = () => {
+    const d = M.draft, hc = [], days = parseInt(d.days, 10);
+    if (!d.goals.length) return bad('请至少选择一个目标。');
+    if (!(days > 0)) return bad('期限须为正整数（游戏日）。');
+    for (const [k, s] of Object.entries(d.cons)) {
+      if (!s.on) continue;
+      const v = parseFloat(s.v), pct = k === 'max_tax_rate';
+      if (k === 'forbid_action') { if (!s.v) return bad('请为“禁止动作”选择动作。'); hc.push({ type: k, action_type: s.v }); }
+      else if (!(v >= 0) || (pct && v > 100)) return bad(`“${nm(k)}”的数值无效${pct ? '（应为 0～100）' : ''}。`);
+      else hc.push({ type: k, limit: pct ? v / 100 : v });
+    }
+    call(async () => {
+      const r = await post(`/api/decrees/${encodeURIComponent(d.id)}/confirm`, { interpretation: { goals: d.goals, hard_constraints: hc, duration_ticks: days } });
+      M.draft = null; M.skip.push(String(d.id));
+      say('o', r.queued ? `政令 ${d.id} 已排队，恢复运行后生效。` : `政令 ${d.id} 已生效${r.decree_version ? `，版本 ${r.decree_version}` : ''}。`);
+    });
+  };
+  const drawCompose = () => [
+    h('textarea', { class: 'dd-ta', placeholder: '输入政策目标、适用主体及财政约束…', oninput: e => { M.text = e.target.value; save(); } }, M.text),
+    h('div', { class: 'dd-row' }, h('span', { class: 'dd-n' }, '拟稿后核对政策解释，再予签发。'),
+      h('button', { class: 'dd-btn', type: 'button', disabled: M.busy, onclick: create }, '生成政令草案 ↗')),
+  ];
+  const drawDraft = d => {
+    const chk = (on, fn) => h('input', { type: 'checkbox', checked: on, onchange: e => { fn(e.target.checked); save(); } });
+    const days = h('input', { class: 'dd-in', type: 'number', min: 1, step: 1, value: d.days, oninput: e => { d.days = e.target.value; save(); } });
+    const acts = pick('action_types');
+    return [
+      h('p', { class: 'dd-raw' }, `${d.id}　${d.raw_text}`),
+      h('div', { class: 'dd-l' }, '目标（可多选）'),
+      ...pick('goal_types').map(g => h('label', { class: 'dd-chip' }, chk(d.goals.includes(key(g)), on => { d.goals = d.goals.filter(x => x !== key(g)).concat(on ? [key(g)] : []); }), nm(g))),
+      h('div', { class: 'dd-l' }, '硬约束（可不选）'),
+      ...pick('hard_constraint_types').map(c => {
+        const k = key(c), s = d.cons[k] || (d.cons[k] = { on: false, v: '' }), set = e => { s.v = e.target.value; save(); };
+        const field = k === 'forbid_action'
+          ? h('select', { class: 'dd-in', onchange: set }, h('option', { value: '' }, acts.length ? '选择动作' : '词典暂无动作'), ...acts.map(a => h('option', { value: key(a), selected: s.v === key(a) }, nm(a))))
+          : h('input', { class: 'dd-in', type: 'number', min: 0, step: 'any', value: s.v, oninput: set });
+        return h('div', { class: 'dd-cr' }, h('label', { class: 'dd-chip' }, chk(s.on, on => { s.on = on; }), nm(c)), field, h('span', { class: 'dd-n' }, UNIT[k] || ''));
+      }),
+      h('div', { class: 'dd-l' }, '期限（游戏日）'),
+      h('div', { class: 'dd-cr' }, days, ...[30, 90, 180, 365].map(n => h('button', { class: 'dd-tg', type: 'button', onclick: () => { d.days = days.value = n; save(); } }, n))),
+      h('div', { class: 'dd-row' },
+        h('button', { class: 'dd-tg', type: 'button', disabled: M.busy, onclick: () => { M.skip.push(String(d.id)); M.draft = null; save(); draw(true); } }, '另拟新稿'),
+        h('button', { class: 'dd-btn p', type: 'button', disabled: M.busy, onclick: submit }, M.paused ? '确认并排队　→' : '确认签发　→')),
+      M.paused && h('p', { class: 'dd-msg w' }, '模拟已暂停：确认后的政令先排队，恢复运行后生效。'),
+    ];
+  };
+  const drawForm = () => form.replaceChildren(...[...(M.draft ? drawDraft(M.draft) : drawCompose()), M.msg && h('p', { class: 'dd-msg ' + M.msg.k }, M.msg.s)].filter(Boolean));
+  const drawRecs = () => recs.replaceChildren(h('div', { class: 'dd-l' }, '政令记录'), M.list.length
+    ? h('ul', { class: 'dd-li' }, ...[...M.list].reverse().map(d => h('li', { class: 'dd-it' }, h('span', { class: 'dd-id' }, String(d.id)), h('span', { class: 'dd-tx', title: d.raw_text }, d.raw_text),
+      h('span', { class: 'dd-pill dd-s-' + d.status }, (STATUS[d.status] || d.status) + (d.status !== 'draft' && d.version ? ` v${d.version}` : '')))))
+    : h('p', { class: 'dd-n' }, '尚无政令记录。'));
+  const drawHead = () => {
+    const cnt = s => M.list.filter(d => d.status === s).length;
+    head.replaceChildren(h('h3', { class: 'dd-t' }, '政令拟办'),
+      h('span', { class: 'dd-n' }, `本期生效 ${String(cnt('active')).padStart(2, '0')}${cnt('queued') ? ` · 排队 ${cnt('queued')}` : ''}${M.draft ? ` · 待签草案 ${M.draft.id}` : ''}`),
+      h('button', { class: 'dd-tg', type: 'button', onclick: () => { M.open = !M.open; save(); draw(); } }, M.open ? '收起' : '展开'));
+  };
+  const sigs = {}, part = (id, v, fn) => { const x = JSON.stringify(v); if (sigs[id] !== x) { sigs[id] = x; fn(); } };
+  const draw = force => {
+    const a = document.activeElement, typing = form.contains(a) && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && a.type === 'number'));
+    if (force) for (const k in sigs) delete sigs[k];
+    root.classList.toggle('dd-c', !M.open); body.hidden = !M.open;
+    part('h', [M.open, M.draft && M.draft.id, M.list.map(d => d.status)], drawHead);
+    if (force || !typing) part('f', [M.draft && M.draft.id, M.draft && M.paused, M.draft && ['goal_types', 'hard_constraint_types', 'action_types'].map(pick)], drawForm);
+    part('r', M.list.map(d => [d.id, d.status, d.version, d.raw_text]), drawRecs);
+  };
+  const onState = ev => {
+    const s = ev.detail; if (!s) return;
+    M.list = Array.isArray(s.decrees) ? s.decrees : []; M.paused = !!(s.snapshot && s.snapshot.paused); M.dict = s.registered_dictionary || M.dict;
+    const ds = M.list.filter(d => d.status === 'draft'), cur = M.draft && M.list.find(d => String(d.id) === String(M.draft.id));
+    M.skip = M.skip.filter(id => ds.some(d => String(d.id) === id));
+    if (cur ? cur.status !== 'draft' : M.draft && (M.draft.seen || !M.live)) M.draft = null; // 已在别处确认、已重开局，或刷新后服务端已无此稿
+    else if (cur) M.draft.seen = true;
+    const next = M.draft ? null : ds.filter(d => !M.skip.includes(String(d.id))).pop();
+    if (next) M.draft = { id: next.id, raw_text: next.raw_text, goals: [], cons: {}, days: 90, seen: true };
+    M.live = true; save(); draw();
+  };
+  const start = () => {
+    const dock = document.getElementById('decreeDock'); if (!dock) return;
+    document.head.append(h('style', {}, CSS));
+    dock.replaceChildren(root);
+    window.addEventListener('game-state', onState);
+    draw(true);
+    window.dispatchEvent(new CustomEvent('game-refresh'));
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
