@@ -133,6 +133,27 @@ function M.view(w,viewer)
   end
   return out
 end
+-- Complete days only; missing days contribute zero. Canonical production
+-- receipts must also be present in the committed ledger, not just its index.
+function M.harvest_production(w,f,day)
+  local total,used,ids=0,0,{}
+  if not f or f.region_id~='agricultural' or f.output_resource~='survival_goods' then return 0,0,ids end
+  local entries={}; for _,e in ipairs(w.ledger.entries) do entries[e]=true end
+  for tick=day-60,day-1 do
+    local e=w.ledger.by_request_id['production_'..f.id..tick]
+    if e and entries[e] and e.request_id=='production_'..f.id..tick and e.status=='COMMITTED' and e.tick==tick
+      and e.actor==f.owner_id and e.target==f.region_id and e.type=='produce_invest'
+      and e.authority_ref=='facility_operation' then
+      local output=0
+      for _,mb in ipairs(e.mints_burns or {}) do
+        if mb.account==f.owner_id and mb.reason=='facility_output' and mb.resource=='survival_goods' and mb.delta>0 then output=output+mb.delta end
+        if mb.account==f.owner_id and mb.reason=='facility_input' and mb.resource=='production_goods' and mb.delta<0 then used=used-mb.delta end
+      end
+      if output>0 then total=total+output; ids[#ids+1]=e.id end
+    end
+  end
+  return round(total),round(used),ids
+end
 function M.step(w,emit)
   if w.paused then return end
   local s=w.occurrences
@@ -154,23 +175,20 @@ function M.step(w,emit)
   local crop=require('world.seasons').harvest(w)
   -- Only one real autumn crop per agricultural region and crop year. Weather
   -- selects the outcome before the inventory and actual-production checks.
-  if crop and crop.region=='agricultural' and crop.day==w.tick and crop.outcome=='bumper' and f and f.owner_id=='ministry_agriculture' and f.output_resource=='survival_goods' and f.capacity>0 then
-    local e=w.ledger.by_request_id['production_'..f.id..w.tick]
-    local produced,used=0,0
-    for _,mb in ipairs(e and e.mints_burns or {}) do
-      if mb.account==f.owner_id and mb.reason=='facility_output' and mb.resource=='survival_goods' then produced=produced+mb.delta end
-      if mb.account==f.owner_id and mb.reason=='facility_input' and mb.resource=='production_goods' then used=used-mb.delta end
-    end
-    local amount=floor2(math.min(produced*0.25,8,f.output_base*120-w.accounts[f.owner_id].survival_goods))
-    if produced>0 and used>0 and amount>0 then
+  if crop and crop.region=='agricultural' and crop.day==w.tick and crop.outcome=='bumper' and not crop.drought and not crop.heavy_flood and f and f.owner_id=='ministry_agriculture' and f.output_resource=='survival_goods' and f.capacity>0 then
+    local request='evt:occurrences:harvest:'..crop.year..':'..f.id
+    if w.ledger.by_request_id[request] then return end
+    local produced,used,production_ids=M.harvest_production(w,f,crop.day)
+    local amount=math.min(round(produced*0.15),floor2(f.output_base*120-w.accounts[f.owner_id].survival_goods))
+    if produced>0 and amount>0 then
       local c=newcase(w,'bumper_harvest',f.owner_id,5); c.amount=amount; c.facility=f.id
       c.production=produced; c.input_used=used
       c.crop_year=crop.year; c.region=crop.region; c.weather_cause=crop.cause_event_id; c.weather_causes=copy(crop.causes or {})
-      local request='evt:occurrences:crop:'..c.id
       local r=L.commit_atomic(w,{request_id=request,actor=c.actor,target=c.actor,type='produce_invest',
         source={kind='event',id=request},effect_id=c.id,cause_event_id=crop.cause_event_id or c.id,
+        conditions={crop_year=crop.year,facility_id=f.id,production_days=60,production_total=produced,production_ledger_ids=production_ids},
         mints_burns={{account=c.actor,resource='survival_goods',delta=amount,reason='occurrences_bumper_crop'}},
-        summary='收获日按当日产出增加四分之一实收粮食，受仓容限制。'})
+        summary='收获日前完整60日真实生产入账的15%作为季节性额外实收，受物理仓容限制。'})
       if r.ok then
         w.monthly_acc.agricultural_output=round(w.monthly_acc.agricultural_output+amount)
         w.macro.agricultural_output=round(w.macro.agricultural_output+amount)
@@ -179,7 +197,7 @@ function M.step(w,emit)
     else
       emit({kind='harvest_capacity_limited',family='harvest_capacity_limited',region=crop.region,
         crop_year=crop.year,cause_event_id=crop.cause_event_id,causes=crop.causes,
-        summary='秋季长势有利，但本日缺少已投入并收获的产量或可用仓容，本次没有额外入库。'}, {f.owner_id})
+        summary='秋季长势有利，但此前60日缺少真实生产入账或物理剩余仓容，本次没有额外入库。'}, {f.owner_id})
     end
   end
   f=w.facilities.fac_state_factory

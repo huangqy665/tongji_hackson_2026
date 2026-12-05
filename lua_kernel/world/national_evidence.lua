@@ -95,11 +95,11 @@ function M.verify(w,source,e)
         out.regions[rid]={food_shortage=r.food_shortage,daily_food_requirement=r.daily_food_requirement}
       end
     elseif e.family=='national_harvest' then
-      if not receipt(w,v.harvest_ledger_id) then return end
-      for _,id in ipairs(v.delivery_ledger_ids or {}) do if not receipt(w,id) then return end end
-      if not v.national_daily_need or (v.total_net_delivered or 0)+1e-7<7*v.national_daily_need
-        or #(v.delivery_days or {})<5 then return end
-      out=pick(v,{'realized','harvest_bonus','regional_net_deliveries','origin_region','total_net_delivered','national_daily_need','national_ration_days','delivery_day_count','delivery_days','substantial_delivery_days','substantial_regions'})
+      if n~=2 or not regions.industrial or not regions.admin_commercial or e.kind~='settled' then return end
+      out=require('world.national_food').harvest_evidence(w)
+      if not out or e.ledger_id~=out.harvest_ledger_id then return end
+      out=pick(out,{'realized','harvest_bonus','harvest_ration_days','required_harvest_bonus','production_total','production_window_days','regional_net_deliveries','origin_region','total_net_delivered','national_daily_need','national_ration_days','delivery_day_count','delivery_days','substantial_regions'})
+
     else
       if e.kind=='opened' then
         for rid in pairs(regions) do

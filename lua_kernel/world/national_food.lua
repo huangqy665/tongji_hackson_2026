@@ -18,12 +18,13 @@ function M.init(w)
     streak={},cases={},seen={},cooldown={},weather={},history={},requests={}}
 end
 -- Saved with the world; missing fields use defaults for older saves.
-local defaults={harvest_window_days=30,harvest_delivery_days=5,harvest_national_days=7,
+local defaults={harvest_bonus_days=5,harvest_window_days=30,harvest_delivery_days=5,harvest_national_days=7,
   harvest_region_share=0.20,harvest_daily_days=0.5,relief_days=6,
   relief_min_days=1,leader_wait_days=3}
 local function param(w,k)
   local v=(w.national_food.parameters or {})[k]
   if type(v)~='number' or v~=v or v==math.huge or v<defaults[k] then return defaults[k] end
+  if k=='harvest_window_days' then return 30 end
   if k=='relief_days' then return math.min(7,v) end
   return v
 end
@@ -214,24 +215,30 @@ local function crisis(w,s,emit)
   end
 end
 -- Positive news is retrospective: an autumn voucher alone is never national.
-local function harvest(w,s,emit)
-  local f='national_harvest'; if not enabled(s,f) then return end
+function M.harvest_evidence(w)
+  local s=w.national_food
+  if not s then return end
   local h=S.harvest(w)
   if not h or h.outcome~='bumper' or h.drought or h.heavy_flood or w.tick<h.day or w.tick>h.day+param(w,'harvest_window_days') then return end
-  local key=tostring(h.year)
-  if s.seen['harvest:'..key] or s.clock<(s.cooldown[f] or 0) then return end
+  local fac=w.facilities.fac_agri_farm
+  if not fac then return end
+  local production=require('world.occurrences').harvest_production(w,fac,h.day)
+  local request='evt:occurrences:harvest:'..h.year..':'..fac.id
   local voucher,bonus,voucher_index
   for index,e in ipairs(w.ledger.entries) do
-    if e.tick==h.day and e.status=='COMMITTED' and e.source and e.source.kind=='event' then
+    if e==w.ledger.by_request_id[request] and e.request_id==request and e.tick==h.day and e.status=='COMMITTED'
+      and e.actor==fac.owner_id and e.type=='produce_invest' and e.source and e.source.kind=='event' and e.source.id==request
+      and (e.conditions or {}).crop_year==h.year and e.conditions.facility_id==fac.id then
       for _,mb in ipairs(e.mints_burns or {}) do
         if mb.account=='ministry_agriculture' and mb.resource=='survival_goods' and mb.reason=='occurrences_bumper_crop' and mb.delta>0 then voucher=e; bonus=mb.delta; voucher_index=index end
       end
     end
   end
-  if not voucher then return end
-  local gains,ids,days={},{},{}
+  if not voucher or bonus>math.floor(production*0.15*100+0.5)/100 then return end
+  local gains,ids,days,seen_receipts={},{},{},{}
   for index,e in ipairs(w.ledger.entries) do
-    if index>voucher_index and e.tick>h.day and e.tick<=w.tick and e.status=='COMMITTED' then
+    if index>voucher_index and e.tick>h.day and e.tick<=w.tick and e.status=='COMMITTED' and not seen_receipts[e.id] then
+      seen_receipts[e.id]=true
       for _,tr in ipairs(e.transfers or {}) do
         if tr.resource=='survival_goods' and tr.amount>0 then
           -- Agricultural households buying local grain do not cross a regional border.
@@ -265,17 +272,27 @@ local function harvest(w,s,emit)
     if n>=daily*param(w,'harvest_daily_days') then delivery_days[#delivery_days+1]=tick end
   end
   table.sort(delivery_days)
-  if daily<=0 or #qualified<2 or total_net<threshold or #delivery_days<param(w,'harvest_delivery_days') then return end
-  local c=newcase(w,f,rs); c.status='SETTLED'; c.cause=h.cause_event_id
+  if daily<=0 or bonus+1e-7<daily*param(w,'harvest_bonus_days') or #qualified<2 or total_net<threshold or #delivery_days<param(w,'harvest_delivery_days') then return end
   local receipts={}; for id in pairs(ids) do receipts[#receipts+1]=id end; table.sort(receipts)
-  post(w,c,'settled',string.format('全国秋粮跨区供给简报：本年丰收有%.2f游戏单位增产实收凭证；秋收后已向%d个地区净交付%.2f游戏单位口粮，覆盖%d个实质交付日，相当于全国%.2f天基础口粮。该供给来自农业粮源的实际交易，不归因于增产奖励；已交付不等于仍在库。',
-      bonus,#rs,total_net,#delivery_days,total_net/daily),
-    {realized=true,harvest_bonus=bonus,harvest_fact_only=true,
+  return {realized=true,harvest_bonus=bonus,harvest_fact_only=true,
+      harvest_ration_days=bonus/daily,required_harvest_bonus=daily*param(w,'harvest_bonus_days'),
+      production_total=production,production_window_days=60,
       unit='survival_goods游戏单位',origin_region='agricultural',regional_net_deliveries=gains,delivery_ledger_ids=receipts,
       delivery_days=delivery_days,delivery_day_count=#delivery_days,region_count=#rs,
       substantial_regions=qualified,total_net_delivered=total_net,national_daily_need=daily,
       national_ration_days=total_net/daily,required_total=threshold,
-      harvest_ledger_id=voucher.id},emit,voucher.id)
+      harvest_ledger_id=voucher.id}
+end
+local function harvest(w,s,emit)
+  local f='national_harvest'; if not enabled(s,f) then return end
+  local h=S.harvest(w); if not h then return end
+  local key=tostring(h.year)
+  if s.seen['harvest:'..key] or s.clock<(s.cooldown[f] or 0) then return end
+  local v=M.harvest_evidence(w); if not v then return end
+  local c=newcase(w,f,{'industrial','admin_commercial'}); c.status='SETTLED'; c.cause=h.cause_event_id
+  post(w,c,'settled',string.format('全国秋粮丰收及跨区供应：真实额外增收%.2f游戏单位，折合全国%.2f天基础口粮；秋收后工业区净交付%.2f、行政商业区净交付%.2f，合计%.2f，折合全国%.2f天，覆盖%d个实质交付日。增收与供给为两项独立事实；交易供给并非全部源自额外增收，已交付不等于仍在库。',
+      v.harvest_bonus,v.harvest_ration_days,v.regional_net_deliveries.industrial,v.regional_net_deliveries.admin_commercial,
+      v.total_net_delivered,v.national_ration_days,v.delivery_day_count),v,emit,v.harvest_ledger_id)
   s.seen['harvest:'..key]=true; s.cooldown[f]=s.clock+90
 end
 local function weather(w,s,emit)
