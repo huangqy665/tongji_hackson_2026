@@ -143,8 +143,8 @@ function Kernel.step_tick()
   return JSON.encode(Economy.step_tick(W))
 end
 
-function Kernel.get_agent_view(agent_id)
-  return JSON.encode(World.build_agent_view(W, agent_id), { indent = true })
+function Kernel.get_agent_view(agent_id, history_limit)
+  return JSON.encode(World.build_agent_view(W, agent_id, history_limit), { indent = true })
 end
 
 function Kernel.get_snapshot()

@@ -108,31 +108,60 @@ function M.check_permission(world, actor_id, action_type, target_id)
 end
 
 -- 校验动作/候选计划是否违反当前生效政令的硬约束
+local function scope_matches(world, scope, action)
+  scope = scope or {}
+  if #(scope.agents or {}) == 0 and #(scope.regions or {}) == 0 then return true end
+  local parties, regions = {}, {}
+  local function party(id)
+    if not id then return end
+    parties[id] = true
+    local agent = world.agents[id]
+    if agent and #agent.jurisdiction == 1 then regions[agent.jurisdiction[1]] = true end
+    if world.regions[id] then regions[id] = true end
+  end
+  party(action.actor_id)
+  party(action.target_id)
+  for id, amount in pairs(action.allocations or {}) do if amount > 0 then party(id) end end
+  for _, key in ipairs({ "region_id", "region", "home_region", "sector" }) do
+    if action[key] then regions[action[key]] = true end
+  end
+  local facility = world.facilities[action.facility_id or action.target_facility]
+  if facility then regions[facility.region_id] = true end
+  for _, id in ipairs(scope.agents or {}) do if parties[id] then return true end end
+  for _, id in ipairs(scope.regions or {}) do if regions[id] then return true end end
+  return false
+end
+
+function M.decree_applies(world, decree, action_payload)
+  return decree.status == "ACTIVE" and world.tick >= decree.effective_tick
+    and (not decree.expiry_tick or world.tick <= decree.expiry_tick) and scope_matches(world, decree.scope, action_payload)
+end
+
 function M.check_hard_constraints(world, action_payload)
   for _, decree in ipairs(world.decrees.list) do
-    if decree.status == "ACTIVE" then
+    if M.decree_applies(world, decree, action_payload) then
       for _, hc in ipairs(decree.hard_constraints or {}) do
         -- 约束 1：禁止提高税率
         if hc.type == "max_tax_rate" and action_payload.tax_rate_delta and action_payload.tax_rate_delta > 0 then
           local new_rate = world.macro.tax_rate + action_payload.tax_rate_delta
           if new_rate > hc.limit then
-            return false, string.format("violates_decree_%s:tax_rate_exceeds_%.2f", decree.id, hc.limit)
+            return false, string.format("violates_decree_%s:v%d:tax_rate_exceeds_%.2f", decree.id, decree.version, hc.limit)
           end
         end
         -- 约束 2：财政支出上限
         if hc.type == "max_fiscal_spend" and action_payload.fiscal_spend and action_payload.fiscal_spend > hc.limit then
-          return false, string.format("violates_decree_%s:fiscal_spend_exceeds_%.2f", decree.id, hc.limit)
+          return false, string.format("violates_decree_%s:v%d:fiscal_spend_exceeds_%.2f", decree.id, decree.version, hc.limit)
         end
         -- 约束 3：保障粮食最低拨款/最低供给底线
         if hc.type == "min_food_budget" and action_payload.allocations then
           local agri_alloc = action_payload.allocations.ministry_agriculture or 0
           if agri_alloc < hc.limit then
-            return false, string.format("violates_decree_%s:food_budget_below_%.2f", decree.id, hc.limit)
+            return false, string.format("violates_decree_%s:v%d:food_budget_below_%.2f", decree.id, decree.version, hc.limit)
           end
         end
         -- 约束 4：禁止特定动作类型
         if hc.type == "forbid_action" and action_payload.action_type == hc.action_type then
-          return false, string.format("violates_decree_%s:action_forbidden_%s", decree.id, hc.action_type)
+          return false, string.format("violates_decree_%s:v%d:action_forbidden_%s", decree.id, decree.version, hc.action_type)
         end
       end
     end

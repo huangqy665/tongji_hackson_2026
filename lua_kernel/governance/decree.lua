@@ -62,7 +62,7 @@ function M.submit_decree(world, raw_text, issuer)
     raw_text = raw_text,
     issuer = issuer or "player_leader",
     status = "PENDING_CONFIRM",
-    scope = { regions = { "industrial", "agricultural", "admin_commercial" }, agents = {} },
+    scope = { regions = {}, agents = {} },
     authorization = { issuer = issuer or "player_leader" },
     goals = {},
     hard_constraints = {},
@@ -122,6 +122,9 @@ function M.confirm_decree(world, decree_id, interp)
   else
     decree.expiry_tick = interp.expiry_tick
   end
+  for _, agent_id in ipairs({ "central_general_office", "central_finance_comm", "ministry_industry", "ministry_agriculture" }) do
+    world.pending_wakeups[agent_id] = true
+  end
   decree.replaces_decree_id = interp.replaces_decree_id
 
   if decree.replaces_decree_id and store.by_id[decree.replaces_decree_id] then
@@ -169,7 +172,8 @@ end
 function M.get_active_decrees(world)
   local res = {}
   for _, decree in ipairs(world.decrees.list) do
-    if decree.status == "ACTIVE" then
+    if decree.status == "ACTIVE" and world.tick >= decree.effective_tick
+      and (not decree.expiry_tick or world.tick <= decree.expiry_tick) then
       res[#res + 1] = {
         id = decree.id,
         version = decree.version,
