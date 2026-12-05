@@ -21,10 +21,12 @@ end
 local function publish(w,emit,c,kind,summary,receipt)
   local row=emit({kind=kind,summary=summary,family=c.family,region=REGION,
     incident_id=c.id,effect_id=c.id,cause_event_id=c.cause_event_id,
+    weather_cause_event_id=c.weather_cause_event_id,
     start_tick=c.start_tick,due_tick=c.due_tick,recovery_tick=c.recovery_tick,
     status=c.status,amount=c.amount,price=c.price,cost=c.cost,
     ledger_id=receipt and receipt.id}, {SELLER,BUYER,'local_agricultural'})
-  if not c.cause_event_id then c.cause_event_id=row.id end
+  -- Onset points upstream to weather; subsequent changes/receipts point to onset.
+  if kind=='seasonal_illness_onset' or not c.cause_event_id then c.cause_event_id=row.id end
 end
 function M.init(w)
   local seed=type(w.seed)=='number' and w.seed or 1
@@ -87,7 +89,8 @@ local function execute(w,c,request,source,emit)
     type='resource_transfer',source=source,cause_event_id=c.cause_event_id,
     parent_event_id=c.cause_event_id,effect_id=c.id,transfers=legs,
     authority_ref=select(2,H.check_permission(w,SELLER,'resource_transfer',BUYER)),
-    conditions={family=c.family,amount=c.amount,price=c.price,cost=c.cost,region=REGION},
+    conditions={family=c.family,amount=c.amount,price=c.price,cost=c.cost,region=REGION,
+      weather_cause_event_id=c.weather_cause_event_id},
     summary=c.cost and '村镇集市成交：农户付款，农业部交付生活物资' or '生活物资救济已交付，临时缺勤期缩短'})
   if result.ok then
     c.response='SETTLED'; c.ledger_id=result.ledger_entry.id

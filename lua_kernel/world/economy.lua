@@ -270,10 +270,12 @@ function M.step_tick(world)
       paused = true,
       snapshot = World.build_snapshot(world),
       events = {},
+      administrative_receipts = require('world.reports').administrative_receipts(world,{}),
       woken_agents = {}
     }
   end
 
+  local receipt_start = world.administrative_receipt_cursor or 0
   world.tick = world.tick + 1
   Contracts.expire_proposals(world)
   world.date = World.format_date(world.tick)
@@ -304,8 +306,10 @@ function M.step_tick(world)
   require('world.events').after_day(world,tick_events,'operating')
   agri_out=world.macro.agricultural_output
   run_calendar_events(world, tick_events)
-  require('world.events').after_day(world,tick_events,'payroll')
   avg_sat = Rules.settle_welfare(world)
+  -- Pressure detection requires settled welfare and actual calendar receipts.
+  -- Drain its outbox before wake detection and the daily chronicle.
+  require('world.events').after_day(world,tick_events,'payroll')
 
   -- 6. 宏观指标汇总（折算年化/日度实时指标）
   world.macro.treasury_balance = round2(world.accounts.national_treasury.money)
@@ -324,10 +328,15 @@ function M.step_tick(world)
 
   require('world.chronicle').settle(world, tick_events)
 
+  local receipt_events={}
+  for i=receipt_start+1,#world.events do receipt_events[#receipt_events+1]=world.events[i] end
+  world.administrative_receipt_cursor=#world.events
+  local receipts=require('world.reports').administrative_receipts(world,receipt_events)
   return {
+    administrative_receipts = receipts,
     paused = false,
     snapshot = World.build_snapshot(world),
-    events = tick_events,
+    events = require('world.national_briefing').filter(world,tick_events,'player_leader'),
     woken_agents = woken
   }
 end

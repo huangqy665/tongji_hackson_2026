@@ -15,6 +15,31 @@ local function round2(x)
   return math.floor(x * 100 + 0.5) / 100
 end
 
+-- External consumers share the ledger key space; internal producers keep their IDs.
+-- Match only formats owned by actual producers, not public business vocabulary.
+function M.external_request_error(world, id)
+  if type(id) ~= "string" then return nil end
+  if id:sub(1,4) == "evt:" then return "reserved_event_request_id" end
+  if id:match("^monthly_wages_t%d+$") or id:match("^monthly_tax_t%d+$")
+    or id:match("^plan_plan_prop_%d%d%d%d%d*_%d%d%d%d*_t%d+$")
+    or id:match("^credit:confirm:") or id:match("^credit:repay:")
+    or id:sub(1,11) == "governance:" then
+    return "reserved_system_request_id"
+  end
+  local function daily(prefix, names)
+    for _, name in ipairs(names) do
+      local base = prefix .. name
+      if id:sub(1,#base) == base and id:sub(#base+1):match("^%d+$") then return true end
+    end
+  end
+  if daily("production_", world.facility_order)
+    or daily("consume_", world.region_order)
+    or daily("raw_", {"ministry_agriculture", "admin_commercial_pool"})
+    or daily("food_", {"class_workers", "class_farmers", "admin_commercial_pool"}) then
+    return "reserved_system_request_id"
+  end
+end
+
 function M.new_store()
   return {
     entry_seq = 0,

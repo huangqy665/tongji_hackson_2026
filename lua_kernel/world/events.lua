@@ -25,12 +25,14 @@ function M.initialize(w)
 end
 -- Only trusted Lua producers may append; HTTP and Jev have no write path.
 function M.emit(w, row, wake_ids)
+  if w.paused then return nil end
   local s=w.world_events
   local e=copy(row)
   e.cursor=#s.feed+1; e.id='world_event_'..e.cursor
-  e.type=e.kind; e.date=w.date; e.tick=w.tick; e.visibility='public'
+  e.type=e.kind; e.date=w.date; e.tick=w.tick; e.visibility=e.visibility or 'public'
   s.feed[e.cursor]=e; s.pending[#s.pending+1]=e
   if e.ledger_id then s.receipt_index[e.ledger_id]=e end
+  require('world.national_briefing').register(w,e,wake_ids)
   for _,actor in ipairs(wake_ids or {}) do Actions.wake(w,actor) end
   return e
 end
@@ -41,27 +43,44 @@ function M.after_day(w,events,phase)
   for _,e in ipairs(w.world_events.pending) do events[#events+1]=copy(e) end
   w.world_events.pending={}
 end
-function M.act(w,r,a,c) return require('world.event_runtime').act(w,r,a,c,emitter(w)) end
+function M.act(w,r,a,c)
+  local reason = Ledger.external_request_error(w,r)
+  if reason then
+    return {ok=false,reason=reason == "reserved_event_request_id" and "invalid_event_request_id" or reason}
+  end
+  return require('world.event_runtime').act(w,r,a,c,emitter(w))
+end
 function M.player_command(w,c)
   if w.paused then return {ok=false,reason='world_paused'} end
+  local national=c.type=='national_event_decision'
+  if national and not require('world.national_briefing').validate_command(c) then
+    return {ok=false,reason='invalid_national_command'}
+  end
   if type(c.case_id)~='string' or #c.case_id>128 or type(c.request_id)~='string' or #c.request_id<1 or #c.request_id>128
     or c.request_id:find('%c') or c.request_id:sub(1,4)=='evt:' then return {ok=false,reason='invalid_case_request'} end
+  local reason = Ledger.external_request_error(w,c.request_id)
+  if reason then return {ok=false,reason=reason} end
   if c.actor_id and c.actor_id~='player_leader' then return {ok=false,reason='invalid_player_actor'} end
   local s=w.world_events; s.player_orders=s.player_orders or {}
   local cached=s.player_orders[c.request_id]
   if cached then
-    if cached.cmd~=c.type or cached.case_id~=c.case_id then return {ok=false,reason='request_id_conflict'} end
+    if cached.cmd~=c.type or cached.case_id~=c.case_id or cached.choice_id~=c.choice_id then return {ok=false,reason='request_id_conflict'} end
     local res=copy(cached.result);res.idempotent_hit=true;return res
   end
-  local r=require('world.event_runtime').command(w,c,emitter(w))
+  local runtime=require('world.event_runtime')
+  if national and type(runtime.national_command)~='function' then return {ok=false,reason='national_runtime_unavailable'} end
+  -- Runtime rechecks fixed choice, case state, active decrees and available funds
+  -- at execution (including resume), and commits atomically before publishing.
+  local r=(national and runtime.national_command or runtime.command)(w,c,emitter(w))
   if not r.ok then return r end
   -- The player gets proof of the order. The underlying private batch and its
   -- reservation are only exposed by the issuer / a completed audit.
   local e=r.ledger_entry
   local out={ok=true,case_id=c.case_id,request_id=c.request_id,command=c.type,ledger_id=e and e.id,
+    choice_id=c.choice_id,
     idempotent_hit=r.idempotent_hit or false}
   if e then out.ledger_entry={id=e.id,tick=e.tick,type=e.type,source=copy(e.source),status=e.status} end
-  s.player_orders[c.request_id]={cmd=c.type,case_id=c.case_id,result=copy(out)}
+  s.player_orders[c.request_id]={cmd=c.type,case_id=c.case_id,choice_id=c.choice_id,result=copy(out)}
   return out
 end
 local function publish(w, kind, terms, receipt, reason)
@@ -124,6 +143,8 @@ function M.respond(w, request, actor, event_id)
   if type(request)~='string' or #request<1 or #request>128 or request:find('%c') or request:sub(1,4)=='evt:' then
     return {ok=false,reason='invalid_event_request_id'}
   end
+  local reason = Ledger.external_request_error(w,request)
+  if reason then return {ok=false,reason=reason} end
   local sh = w.world_events.shipment
   if not sh or sh.terms.event_id~=event_id then return {ok=false,reason='unknown_shipment'} end
   if w.tick>=sh.terms.due_tick then return {ok=false,reason='shipment_response_late'} end
@@ -185,8 +206,15 @@ function M.read(w, viewer, cursor, limit)
   local feed = w.world_events.feed
   if not integer(cursor,#feed) then return {ok=false,reason='invalid_cursor'} end
   if not integer(limit,100) or limit<1 then return {ok=false,reason='invalid_limit'} end
-  local out = {}; local last = math.min(#feed,cursor+limit)
-  for i=cursor+1,last do out[#out+1]=copy(feed[i]) end
+  -- Cursor is a scanned raw-feed position, not a count of visible rows.
+  -- Scan hidden rows too, so clients never guess local event IDs.
+  local out = {}; local last = cursor
+  for i=cursor+1,#feed do
+    last=i
+    local row=require('world.national_briefing').project(w,feed[i],viewer)
+    if row then out[#out+1]=row end
+    if #out>=limit then break end
+  end
   if #out==0 then setmetatable(out,{__index={__is_array=true}}) end
   return {ok=true,events=out,next_cursor=last,has_more=last<#feed}
 end

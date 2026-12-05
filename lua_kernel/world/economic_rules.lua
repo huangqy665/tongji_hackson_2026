@@ -24,7 +24,7 @@ function M.raw_market(w)
   local price = r(1.2 * w.macro.price_index)
   for _, buyer in ipairs({'ministry_agriculture','admin_commercial_pool'}) do
     trade(w,'raw_'..buyer,buyer,'soe_enterprise','production_goods',
-      math.min(0.8,math.max(0,12-available(w,buyer,'production_goods'))),price)
+      math.min(require('world.national_rail').cargo_limit(w,buyer,'soe_enterprise','production_goods',0.8),math.max(0,12-available(w,buyer,'production_goods'))),price)
   end
 end
 function M.produce(w)
@@ -52,14 +52,29 @@ function M.produce(w)
       used=r(used*fulfilled); ratio=ratio*fulfilled; qty=r(paid)
     elseif qty>0 then
       -- Saturate stores at 120 operating days; excess capacity is idled, not minted.
-      qty=math.min(qty,math.max(0,r(f.output_base*120-available(w,f.owner_id,f.output_resource))))
-      if qty==0 then used=0; ratio=0 end
+      local full_output=math.max(0,f.output_base)*scale
+      local on_hand=w.accounts[f.owner_id][f.output_resource] or 0
+      local headroom=math.max(0,r(f.output_base*120-on_hand))
+      local same_resource=f.output_resource=='production_goods'
+      -- Solve the rounded recipe in integer output hundredths. Input burned in
+      -- this transaction frees space when input and output share an account.
+      local net_recipe=full_output-(same_resource and need or 0)
+      if net_recipe>0 then ratio=math.min(ratio,headroom/net_recipe) end
+      qty=floor2(full_output*ratio)
+      used=r(full_output>0 and need*qty/full_output or 0)
+      while qty>0 and (qty-(same_resource and used or 0)>headroom+1e-8
+          or used>available(w,f.owner_id,'production_goods')+1e-8) do
+        qty=r(qty-0.01)
+        used=r(full_output>0 and need*qty/full_output or 0)
+      end
+      ratio=full_output>0 and qty/full_output or 0
       changes[#changes+1]={account=f.owner_id,resource=f.output_resource,delta=qty,reason='facility_output'}
     end
     if used>0 then changes[#changes+1]={account=f.owner_id,resource='production_goods',delta=-used,reason='facility_input'} end
     f.utilization=r(ratio)
     local result=L.commit_atomic(w,{request_id='production_'..fid..w.tick,actor=f.owner_id,target=f.region_id,
       type='produce_invest',time_cost=1,authority_ref='facility_operation',transfers=transfers,mints_burns=changes})
+    if not result.ok then f.utilization=0 end
     if result.ok and not result.idempotent_hit then
       outputs[i]=qty
       local key=({'industrial_output','agricultural_output','commercial_output'})[i]
@@ -79,7 +94,8 @@ function M.consume_goods(w,events)
     local need=r(math.max(0,reg.population)*0.003*require("world.event_runtime").demand(w,rid))
     reg.daily_food_requirement=need
     trade(w,'food_'..acc,acc,'ministry_agriculture','survival_goods',
-      math.max(0,need*3-available(w,acc,'survival_goods')),r(0.3*w.macro.price_index))
+      math.min(math.max(0,need*3-available(w,acc,'survival_goods')),
+        require('world.national_rail').cargo_limit(w,acc,'ministry_agriculture','survival_goods',acc=='class_farmers' and math.huge or 2.4)),r(0.3*w.macro.price_index))
     local ate=r(math.min(need,available(w,acc,'survival_goods')))
     if ate>0 then L.commit_atomic(w,{request_id='consume_'..rid..w.tick,actor=acc,target=rid,type='produce_invest',
       mints_burns={{account=acc,resource='survival_goods',delta=-ate,reason='population_consumption'}}}) end
@@ -96,7 +112,8 @@ end
 -- per-person income or accrual profit). Only known operating sources qualify;
 -- loans/principal, equity, grants/project funding, unclassified transfers,
 -- reservations, inventories and unrealized valuation changes are excluded.
--- The cursor visits each new record once; older-tick records are skipped, never
+-- The cursor visits each new record once. Finite operating responses submitted
+-- between closes enter the next observation. Unrelated older records are never
 -- backfilled as today's income. A settled tick is immutable, including on reads.
 function M.settle_welfare(w)
   if w.paused or w.welfare_settled_tick==w.tick then return end
@@ -107,8 +124,10 @@ function M.settle_welfare(w)
   for index=first,last do
     local e=w.ledger.entries[index]
     local family=(e.conditions or {}).family
-    local event_operating=e.source and e.effect_id and e.type=='resource_transfer' and
-      (family=='domestic_order' or family=='wage_arrears' or family=='regional_market_fair')
+    local event_operating=e.source and e.effect_id and (
+      (e.type=='resource_transfer' and (family=='domestic_order' or family=='wage_arrears'
+        or family=='regional_market_fair'))
+      or false)
     local operating=e.type~='loan' and e.type~='loan_repayment' and not e.loan_delta and
       (event_operating or (e.type=='resource_transfer' and (e.authority_ref=='market_trade' or
         e.authority_ref=='monthly_payroll' or e.authority_ref=='monthly_tax_collection')) or

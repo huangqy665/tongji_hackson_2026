@@ -71,7 +71,13 @@ local function post(w,s,emit,family,year,region,summary,causes,extra)
   if #row.causes>0 then row.cause_event_id=row.causes[#row.causes].id end
   for k,v in pairs(extra or {}) do row[k]=v end
   local wakes={}
-  for _,id in ipairs({'ministry_agriculture','class_farmers','admin_commercial_pool'}) do
+  local recipients={'ministry_agriculture','class_farmers'}
+  -- The commercial pool is an account, not an agent. Its regional governor
+  -- handles disrupted circulation and restoration; crop-only news does not.
+  if family=='summer_flood' or family=='summer_flood_recovery' or family=='summer_drainage' then
+    recipients[#recipients+1]='local_commercial'
+  end
+  for _,id in ipairs(recipients) do
     if w.agents[id] then wakes[#wakes+1]=id end
   end
   row.wake_ids=copy(wakes)

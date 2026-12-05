@@ -36,6 +36,8 @@ function M.repay(w,o)
     loan.outstanding=sub(loan.outstanding)
     local a,b=w.accounts[loan.lender],w.accounts[loan.borrower]
     a.loan_assets=sub(a.loan_assets); b.debt=sub(b.debt)
+    local p=w.credit and w.credit.proposals[o.id]
+    if p then p.repaid=math.floor((p.amount-loan.outstanding)*100+0.5)/100 end
     result.ledger_entry.loan_delta={id=o.id,lender=loan.lender,borrower=loan.borrower,principal=-o.amount}
   end
   return result
