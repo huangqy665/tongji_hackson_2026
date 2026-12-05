@@ -5,7 +5,7 @@
     selectedMonth: null, evidenceOpen: false, evidenceCache: {}, renderedEvidenceKey: null, renderedEvidenceRec: null,
     statusText: '', isError: false, loading: false, lastTrigger: null
   };
-  let seq = 0, inflight = null, refreshTimer = null, chartsReady = null;
+  let seq = 0, inflight = null, refreshTimer = null, chartsReady = null, refreshPending = false;
 
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const hasCharts = () => !!(window.ReportCharts && ['treasury', 'months', 'regions', 'evidence'].every((k) => typeof window.ReportCharts[k] === 'function'));
@@ -109,7 +109,11 @@
 
   async function loadReports({ force = false } = {}) {
     if (!force && state.selectedMonth !== null) return;
-    if (inflight && !force) return inflight;
+    if (inflight && !force) {
+      refreshPending = true;
+      return inflight;
+    }
+    refreshPending = false;
     const mySeq = ++seq;
     state.loading = true;
     renderStatus();
@@ -133,6 +137,11 @@
           state.loading = false;
           inflight = null;
           render();
+          // The clock may have advanced and then paused while this response was in flight.
+          const needsLatestDay = refreshPending && dlg.open && state.selectedMonth === null &&
+            !state.isError && state.lastTick > (state.days.at(-1)?.tick ?? -1);
+          refreshPending = false;
+          if (needsLatestDay) loadReports();
         }
       }
     })();
@@ -253,6 +262,7 @@
 
   function closeDialog() {
     if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
+    refreshPending = false;
     ++seq;
     inflight = null;
     state.loading = false;
