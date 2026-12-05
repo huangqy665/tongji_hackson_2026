@@ -5,6 +5,12 @@
 -- world.loans[id].outstanding and accounts[id].loan_assets/debt are matched principal.
 local L=require('ledger.ledger')
 local M={}
+local Authority=require('governance.authority')
+local function authorized(w,actor,target,action)
+  local ok,reason=Authority.check_permission(w,actor,action,target)
+  if not ok then return false,reason end
+  return Authority.check_hard_constraints(w,{actor_id=actor,target_id=target,action_type=action})
+end
 local function amount(n) return type(n)=='number' and n==n and n>0 and n<math.huge and math.abs(n*100-math.floor(n*100+0.5))<1e-6 end
 local function balance(n) return n == nil or (type(n)=='number' and n==n and n>=0 and n<math.huge) end
 local function reject(reason) return {ok=false,reason=reason} end
@@ -13,6 +19,7 @@ function M.issue(w,o)
     or o.lender==o.borrower or not w.accounts[o.lender] or not w.accounts[o.borrower] then return reject('invalid_loan') end
   if not balance(w.accounts[o.lender].loan_assets) or not balance(w.accounts[o.borrower].debt) then return reject('invalid_loan_balances') end
   if (w.loans or {})[o.id] or w.ledger.by_request_id[o.request_id] then return reject('duplicate_loan') end
+  local permitted,why=authorized(w,o.lender,o.borrower,'loan'); if not permitted then return reject(why) end
   local result=L.commit_atomic(w,{request_id=o.request_id,actor=o.lender,target=o.borrower,type='loan',
     transfers={{from=o.lender,to=o.borrower,resource='money',amount=o.amount}}})
   if result.ok then
@@ -29,6 +36,7 @@ function M.repay(w,o)
   if not balance(w.accounts[loan.lender].loan_assets) or not balance(w.accounts[loan.borrower].debt)
     or (w.accounts[loan.lender].loan_assets or 0)<o.amount or (w.accounts[loan.borrower].debt or 0)<o.amount then return reject('invalid_loan_balances') end
   if w.ledger.by_request_id[o.request_id] then return reject('duplicate_repayment') end
+  local permitted,why=authorized(w,loan.borrower,loan.lender,'loan_repayment'); if not permitted then return reject(why) end
   local result=L.commit_atomic(w,{request_id=o.request_id,actor=loan.borrower,target=loan.lender,type='loan_repayment',
     transfers={{from=loan.borrower,to=loan.lender,resource='money',amount=o.amount}}})
   if result.ok then

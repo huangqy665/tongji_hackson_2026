@@ -19,14 +19,33 @@
   const digestTools = {label: key => key === 'food_shortage' ? '生活物资短缺' : zh(key,'政务记录'), narrative,
     reportLink: month => action('reports',month,'查看本期月报')};
   const subscribers = () => { for (const fn of listeners) fn(model); };
+  const retiredSessions = new Set();
   let raw, stateSignature='', model=emptyModel, pollRevision=0, latestRead=0, busy=false, queue=Promise.resolve(), route=null, origin=null;
   let agentView=null, agentKey='', agentRequest=0, pendingScreen=null, modulesReady=false;
   let dialog, body, heading, dock, back, msg, lastHTML='';
+  function acceptState(previous, next, retired) {
+    const sid = next && next.session_id;
+    const tick = next && next.snapshot && next.snapshot.tick;
+    if (typeof sid !== 'string' || !sid || !Number.isInteger(tick)) return false;
+    if (retired && retired.has(sid)) return false;
+    if (previous && previous.session_id === sid) {
+      const prevSnap = previous.snapshot || {};
+      const nextSnap = next.snapshot || {};
+      for (const k of ['tick', 'revision', 'state_sequence']) {
+        const p = prevSnap[k] ?? previous[k];
+        const n = nextSnap[k] ?? next[k];
+        if (typeof p === 'number' && typeof n === 'number' && n < p) return false;
+      }
+    } else if (previous && previous.session_id && previous.session_id !== sid) {
+      retired.add(previous.session_id);
+    }
+    return true;
+  }
   function publish(payload) {
+    if (!Array.isArray(payload?.snapshot?.regions) || !acceptState(raw,payload,retiredSessions)) return false;
     const snapshot = payload.snapshot;
-    if (!snapshot || !Array.isArray(snapshot.regions)) return;
     const nextSignature=JSON.stringify(payload);
-    if(nextSignature===stateSignature && model.statusText!=='连接中断，正在重试')return;
+    if(nextSignature===stateSignature && model.statusText!=='连接中断，正在重试')return true;
     stateSignature=nextSignature;
     if (raw && raw.session_id !== payload.session_id) {
       if (document.querySelector('dialog.rep-dlg[open]')) window.GameReports?.close();
@@ -44,9 +63,12 @@
     window.dispatchEvent(new CustomEvent('game-state',{detail:raw}));
     subscribers();
     if (dialog.open && route) render();
+    return true;
   }
   async function api(path,body) {
-    const options=body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{};
+    const options=body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      ...body,session_id:raw.session_id,command_id:globalThis.crypto?.randomUUID?.() || 'ui-'+Date.now()+'-'+Math.random().toString(36).slice(2)
+    })}:{};
     const response=await fetch(path,{...options,cache:'no-store'});
     if (!response.ok) throw Error('暂时无法读取或执行此项操作');
     return response.json();
@@ -107,11 +129,20 @@
     return window.InstitutionLinks.renderGroups(links,{escape:esc,label:id=>zh(id,'相关方'),narrative,action});
   }
   function clearAgent(){agentKey='';agentView=null;agentRequest++;}
-  function getAgent(id) {
-    const key=raw.session_id+'/'+id+'/'+model.day;
+  async function getAgent(id) {
+    const sid=raw.session_id, tick=raw.snapshot.tick, revision=raw.snapshot.revision ?? tick;
+    const key=sid+'/'+id+'/'+tick+'/'+revision;
     if (agentKey===key)return;
     agentKey=key;const request=++agentRequest;
-    api('/api/agents/'+encodeURIComponent(id)).then(value=>{if(request===agentRequest&&route?.kind==='agent'&&route.id===id){agentView=value;render();}}).catch(()=>{if(request===agentRequest){agentView={unavailable:true};agentKey='';render(false);}});
+    try {
+      const value=await api('/api/agents/'+encodeURIComponent(id));
+      if(request!==agentRequest || route?.kind!=='agent' || route.id!==id || raw.session_id!==sid || value.session_id!==sid)return;
+      agentView=value;
+      agentKey=sid+'/'+id+'/'+(value.tick ?? tick)+'/'+(value.revision ?? revision);
+      render(false);
+    }catch{
+      if(request===agentRequest){agentView={unavailable:true};agentKey='';render(false);}
+    }
   }
   const sub=(key,title,html,open=false)=>'<details data-gd-key="'+esc(key)+'"'+(open?' open':'')+'><summary>'+esc(title)+'</summary>'+html+'</details>';
   const fieldsForLedger=['ledger_id','approval_ledger_id','proposal_id','plan_id','reservation_id','decree_id'];
@@ -137,7 +168,7 @@
     }
     heading.textContent=a.name;
     if(refreshView) getAgent(id);
-    const start=note(a.group+' · '+a.stateLabel);
+    const start=note(a.group+' · '+a.stateLabel)+'<button type="button" data-gd-wake="'+esc(a.id)+'">'+(a.active?'重新评估当前任务':'激活并评估任务')+'</button>';
     if(!agentView)return start+note('正在调取机构档案…');
     if(agentView.unavailable)return start+note('暂时无法读取机构档案。');
     const visible=agentView.visible_state,ledger=list(agentView.confirmed_deltas),logs=list(agentView.execution_results);
@@ -148,6 +179,7 @@
         ...fieldsForLedger.filter(k=>k!=='plan_id'&&p[k]).map(k=>[zh(k),zh(p[k])])]))).join('');
     const decrees=list(visible.active_decrees).map(d=>sub(d.id,zh(d.id)+'　'+d.raw_text,decreeTerms(d))).join('');
     return start+note('可见范围 · '+zh(agentView.clearance)+'　｜　'+dateLabel(agentView.date))+
+      sub('decisions','主体决策与回执',historyHtml(agentView.decision_history))+
       sub('accounts','账户与余额',accounts||note('无可见账户。'),true)+
       sub('macro','可见国家指标',kpis(Object.entries(visible.macro||{}).map(([k,v])=>[zh(k),valueOf(k,v)])))+
       sub('regions','可见地区','<div class="gd-buttons">'+Object.keys(visible.regions||{}).map(r=>action('region',r,zh(r))).join('')+'</div>')+
@@ -156,8 +188,35 @@
       sub('results','最近执行反馈',logs.length?'<ul>'+logs.slice(-12).reverse().map(r=>'<li>'+esc(dayLabel(r.tick)+' · '+zh(r.status)+'　'+narrative(r.summary||r.reason))+'</li>').join('')+'</ul>':note('暂无执行反馈。'))+
       sub('links','最近机构往来',relations(linksFor(id)));
   }
+  function historyHtml(decisions) {
+    const srcMap = { jev: 'Jev', local_rules: '本地策略', lua_rules: 'Lua校验' };
+    const stMap = { committed: '已提交', queued: '已排队', blocked: '已阻止', rejected: '已拒绝', failed: '已失败', timeout: '已超时' };
+    const rows = list(decisions).slice(-12).reverse();
+    if (!rows.length) return note('暂无决策记录');
+    return rows.map((d) => {
+      const reqId = d && d.request_id != null ? String(d.request_id) : '';
+      const src = srcMap[d && d.decision_source] || '来源未记录';
+      const st = stMap[d && d.status] || '—';
+      const day = d && d.tick != null ? esc(String(d.tick)) : '—';
+      const lua = d && d.execution_reason === 'ok' ? '成功' : (d && d.execution_reason != null ? esc(String(d.execution_reason)) : '—');
+      const body = `<p>主体：${esc(String(zh(d.agent_id, '未登记主体')))}｜候选：${esc(String(d.label || zh(d.candidate_id, '尚未选定')))}｜游戏日：${day}｜状态：${esc(st)}</p><p>解释：${esc(String(d.reason ?? '—'))}｜Lua回执：${lua}｜错误：${esc(String(d.error ?? '—'))}</p><p>模型：${esc(String(d.model ?? '—'))}｜请求编号：${esc(reqId || '—')}</p>`;
+      return sub('decision-' + reqId, `${zh(d.agent_id,'未登记主体')} · ${src} · ${st} · 第${day}日`, body);
+    }).join('');
+  }
+  function runtimeHtml(runtime) {
+    const r = runtime || {};
+    const wMap = { ready: '就绪', starting: '启动中', error: '错误', closed: '已关闭', not_started: '未启动' };
+    const mode = ({local:'本地策略',jev:'Jev'})[r.mode] || '—';
+    const worker = wMap[r.worker_status] || '—';
+    const inf = r.in_flight != null ? esc(String(r.in_flight)) : '—';
+    const pen = r.pending != null ? esc(String(r.pending)) : '—';
+    const que = r.queued != null ? esc(String(r.queued)) : '—';
+    const err = r.last_error != null && r.last_error !== '' ? esc(String(r.last_error)) : '—';
+    const summary = `<p>模式：${mode}｜工作进程：${worker}｜进行中：${inf}｜待处理：${pen}｜排队中：${que}</p><p>最近错误：${err}</p>`;
+    return summary + historyHtml(r.recent_decisions);
+  }
   function eventsScreen(){
-    return window.CivicDigest.events(raw.events,digestTools);
+    return sub('decision-runtime','主体决策与运行记录',runtimeHtml(raw.decision_runtime))+window.CivicDigest.events(raw.events,digestTools);
   }
   function decreeTerms(d){
     const terms=d.interpretation||d;
@@ -254,6 +313,14 @@
       if(!el)return;
       if(el===back)goBack();
       else if(el.classList.contains('gd-close'))close();
+      else if(el.dataset.gdWake && route?.kind==='agent' && route.id===el.dataset.gdWake){
+        if(busy)return;
+        el.disabled=true;const id=el.dataset.gdWake;
+        command(()=>api('/api/agents/'+encodeURIComponent(id)+'/wake',{})).finally(()=>{
+          if(el.isConnected)el.disabled=false;
+          if(route?.kind==='agent'&&route.id===id){agentKey='';render();}
+        });
+      }
       else if(el.dataset.gdTo)show(el.dataset.gdTo,el.dataset.gdId);
       else if(el.dataset.gdPage){
         route.page+=Number(el.dataset.gdPage);render();dialog.querySelector('.gd-scroll').scrollTop=0;heading.focus();
@@ -279,6 +346,13 @@
       // Place the theme after the legacy modules' base rules.
       document.head.append(style,visuals,terminal);
       modulesReady=true;refresh();setInterval(()=>{if(!document.hidden)refresh();},900);
+      window.acceptGameState=publish;
+      window.addEventListener('game-state-input',event=>publish(event.detail));
+      if(typeof EventSource==='function'){
+        const stream=new EventSource('/api/stream');
+        stream.addEventListener('state',event=>{try{publish(JSON.parse(event.data));}catch{refresh();}});
+        window.addEventListener('beforeunload',()=>stream.close(),{once:true});
+      }
       document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
       if(pendingScreen){const r=pendingScreen;pendingScreen=null;show(r.kind,r.id);}
     }).catch(()=>{model={...model,statusText:'界面组件加载失败，请刷新'};subscribers();});

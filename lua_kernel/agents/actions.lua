@@ -5,7 +5,7 @@ local M = {}
 M.duties = {
  central_politburo={"Review national priorities", "macro"},
  central_general_office={"Review implementation receipts", "ledger"},
- central_org_dept={"Report office coverage; personnel changes unsupported", "staff"},
+ central_org_dept={"Report office coverage; appointments require explicit player authorization", "staff"},
  central_finance_comm={"Review fiscal room", "fiscal"},
  state_council={"Review departmental execution", "ledger"},
  ndrc={"Review regional investment capacity", "capacity"},
@@ -27,7 +27,7 @@ M.duties = {
  local_commercial={"Review commercial region", "region"},
  soe_enterprise={"Operate owned productive assets", "capacity"},
  private_enterprise={"Invest in owned assets or report missing resources", "capacity"},
- commercial_bank={"Review own liquidity; lending unsupported", "liquidity"},
+ commercial_bank={"Review liquidity and authorize bounded loans", "liquidity"},
  class_workers={"Choose industrial labor supply", "employment"},
  class_farmers={"Choose agricultural labor supply", "food"},
  class_capitalists={"Subscribe private enterprise capital", "liquidity"},
@@ -104,6 +104,8 @@ function M.wake(world, agent_id)
 end
 
 function M.check(world, agent, cand)
+ if cand.action_type=='plan_review' then return require('world.projects').check(world,agent.id,cand.params) end
+ if cand.params.credit_operation then return require('world.credit').check_candidate(world,agent.id,cand) end
  local target = cand.params.receiver or agent.id
  local ok, reason = Authority.check_permission(world, agent.id, cand.action_type, target)
  if not ok then return false, reason end
@@ -141,7 +143,7 @@ function M.execute(world, request_id, agent, cand)
   summary=cand.label})
  if result.ok and not result.idempotent_hit then
   agent.observations.last_report = report
-  if cand.params.subscription then world.pending_wakeups[cand.params.receiver] = true end
+  if cand.params.subscription then require('world.events').wake(world,cand.params.receiver) end
  end
  return result
 end

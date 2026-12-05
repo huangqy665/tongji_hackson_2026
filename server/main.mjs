@@ -4,10 +4,22 @@ import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import { openKernel } from './kernel.mjs';
 import { Game, RequestError } from './game.mjs';
+import { DecisionWorker } from './decision-worker.mjs';
+import { DecisionScheduler } from './scheduler.mjs';
+import { CommandRegistry } from './commands.mjs';
 
 const frontend = fileURLToPath(new URL('../frontend/', import.meta.url));
 const kernel = await openKernel(fileURLToPath(new URL('../lua_kernel/', import.meta.url)));
 const game = new Game(kernel);
+const mode = process.env.DECISION_MODE ?? 'local';
+if (!['local', 'jev'].includes(mode)) throw Error('DECISION_MODE 必须为 local 或 jev');
+const timeoutMs = Number(process.env.DECISION_TIMEOUT_MS ?? (mode === 'jev' ? 15000 : 3000));
+if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120000) throw Error('DECISION_TIMEOUT_MS 必须为 100 至 120000');
+const worker = new DecisionWorker(fileURLToPath(new URL('../', import.meta.url)));
+const scheduler = new DecisionScheduler(game, worker, enqueue, { mode, timeoutMs });
+const commands = new CommandRegistry();
+const subscribers = new Set();
+let lastPublished = '';
 const port = Number(process.env.PORT ?? 4173);
 const dayMs = 5000;
 let started = false;
@@ -19,9 +31,49 @@ let tail = Promise.resolve();
 
 // Timer advances and HTTP actions share one ordered stream into the single Lua world.
 function enqueue(work) {
-  const result = tail.then(work);
+  const result = tail.then(async () => {
+    try { return await work(); }
+    finally { try { publish(); } catch (error) { console.error('状态推送失败', error.message); } }
+  });
   tail = result.catch(() => {});
   return result;
+}
+
+function publish() {
+  if (!game.reports) return;
+  const body = JSON.stringify(game.state());
+  if (body === lastPublished) return;
+  lastPublished = body;
+  for (const response of subscribers) sendState(response, body);
+}
+
+function dropSubscriber(response) {
+  subscribers.delete(response);
+  response.pendingState = null;
+  try { response.destroy(); } catch { /* A closed observer cannot fail a command. */ }
+}
+
+function sendState(response, body) {
+  if (response.destroyed || response.writableEnded) { dropSubscriber(response); return; }
+  // Keep one latest snapshot for a slow observer; never accumulate unbounded frames.
+  if (response.waitingDrain) { response.pendingState = body; return; }
+  try {
+    if (!response.write(`event: state\ndata: ${body}\n\n`)) {
+      response.waitingDrain = true;
+      response.once('drain', () => {
+        response.waitingDrain = false;
+        const latest = response.pendingState; response.pendingState = null;
+        if (latest) sendState(response, latest);
+      });
+    }
+  } catch { dropSubscriber(response); }
+}
+
+function startSimulation() {
+  if (started) return;
+  started = true;
+  scheduler.start();
+  scheduleDay();
 }
 
 function stopDay() {
@@ -70,10 +122,7 @@ async function readBody(request) {
 async function api(method, url, data) {
   if (method === 'GET') {
     if (url === '/api/state') {
-      if (!started) {
-        started = true;
-        scheduleDay();
-      }
+      startSimulation();
       return game.state();
     }
     if (url === '/api/governance') return game.governance();
@@ -86,12 +135,10 @@ async function api(method, url, data) {
     if (agent) return game.agent(agent[1]);
   }
   if (method === 'POST') {
+    return commands.execute(game, url, data, async commandId => {
     const decree = url.match(/^\/api\/decrees\/([\w-]+)\/confirm$/);
     if (url === '/api/decrees' || decree) {
-      if (data.session_id !== undefined && data.session_id !== game.reports.session_id) {
-        throw new RequestError(409, '对局已变更，请核对本局草案后再提交');
-      }
-      return decree ? game.confirm(decree[1], data.interpretation) : game.submit(data.text);
+      return decree ? game.confirm(decree[1], data.interpretation, commandId) : game.submit(data.text);
     }
     if (url === '/api/pause') {
       if (data.paused !== game.snapshot.paused) {
@@ -113,12 +160,18 @@ async function api(method, url, data) {
       return game.state();
     }
     if (url === '/api/reset') {
-      const state = await game.reset();
       stopDay();
+      scheduler.reset();
+      await game.reset();
       remainingDayMs = dayMs;
+      if (started) scheduler.start();
       scheduleDay();
-      return state;
+      return game.state();
     }
+    const wake = url.match(/^\/api\/agents\/([\w-]+)\/wake$/);
+    if (wake) return game.wakeAgent(wake[1]);
+    throw new RequestError(404, '接口不存在');
+    });
   }
   throw new RequestError(404, '接口不存在');
 }
@@ -165,6 +218,19 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname.startsWith('/api/')) {
       const origin = request.headers.origin;
       if (origin && origin !== 'http://' + host) throw new RequestError(403, '仅接受游戏页面的同源请求');
+      if (url.pathname === '/api/stream' && request.method === 'GET') {
+        response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive' });
+        subscribers.add(response);
+        response.on('error', () => dropSubscriber(response));
+        const state = await enqueue(() => { startSimulation(); return game.state(); });
+        sendState(response, JSON.stringify(state));
+        const heartbeat = setInterval(() => {
+          try { sendState(response, JSON.stringify(game.state())); } catch { dropSubscriber(response); }
+        }, 15000);
+        heartbeat.unref();
+        request.on('close', () => { clearInterval(heartbeat); subscribers.delete(response); });
+        return;
+      }
       const data = request.method === 'POST' ? await readBody(request) : null;
       const result = await enqueue(() => api(request.method, url.pathname, data));
       response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(result));
@@ -174,27 +240,34 @@ const server = http.createServer(async (request, response) => {
   } catch (error) {
     if (!error.status) console.error('游戏服务错误', error.message);
     const detail = error.status ? error.message : 'Lua 内核或本地服务出错，请检查服务终端';
+    if (response.headersSent || response.destroyed) { dropSubscriber(response); return; }
     response.writeHead(error.status ?? 500, { 'Content-Type': 'application/json; charset=utf-8' })
       .end(JSON.stringify({ error: detail }));
   }
 });
 
 try {
-  await game.reset();
+  await game.attach();
+  await worker.start();
+  if (worker.status !== 'ready') console.error(worker.lastError);
   server.once('error', error => {
     console.error(error.message);
     kernel.close();
+    worker.close();
     process.exitCode = 1;
   });
   server.listen(port, '127.0.0.1', () => console.log(`国家模拟器 http://127.0.0.1:${server.address().port}/`));
 } catch (error) {
   kernel.close();
+  worker.close();
   throw error;
 }
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.once(signal, () => {
     clearTimeout(timer);
+    for (const response of subscribers) response.end();
     server.close();
     kernel.close();
+    worker.close();
   });
 }

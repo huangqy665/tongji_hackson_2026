@@ -1,11 +1,12 @@
 (() => {
   const FONT = '"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif';
   const state = {
-    sessionId: null, lastTick: null, days: [], months: [], observedMonths: [], snapshot: null,
+    sessionId: null, lastTick: null, lastRevision: null, reportRevision: null, days: [], months: [], observedMonths: [], snapshot: null,
     selectedMonth: null, evidenceOpen: false, evidenceCache: {}, renderedEvidenceKey: null, renderedEvidenceRec: null,
     statusText: '', isError: false, loading: false, lastTrigger: null
   };
   let seq = 0, inflight = null, refreshTimer = null, chartsReady = null, refreshPending = false;
+  const evidenceRequests = new Map();
 
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const hasCharts = () => !!(window.ReportCharts && ['treasury', 'months', 'regions', 'evidence'].every((k) => typeof window.ReportCharts[k] === 'function'));
@@ -89,7 +90,6 @@
   const regionsEl = dlg.querySelector('#rep-regions');
   const evidenceEl = dlg.querySelector('#rep-evidence');
   const figuresRendered = new Map();
-  const pendingEvidence = new Set();
 
   function paintFigure(section, period, html) {
     const previous = figuresRendered.get(section);
@@ -123,6 +123,8 @@
       state.renderedEvidenceRec = null;
       state.snapshot = null;
       state.lastTick = null;
+      state.lastRevision = null;
+      state.reportRevision = null;
       evidenceEl.hidden = true;
     }
     state.sessionId = newSid;
@@ -151,6 +153,7 @@
         if (mySeq !== seq) return;
         if (data?.session_id && state.sessionId && data.session_id !== state.sessionId) return;
         if (!state.sessionId && data?.session_id) state.sessionId = data.session_id;
+        state.reportRevision = data.revision ?? null;
         state.days = Array.isArray(data.days) ? [...data.days].sort((a, b) => (Number(a.tick) || 0) - (Number(b.tick) || 0)) : [];
         state.months = Array.isArray(data.months) ? [...data.months].sort((a, b) => (Number(a.month_index) || 0) - (Number(b.month_index) || 0)) : [];
         state.observedMonths = Array.isArray(data.historical_samples?.months) ? data.historical_samples.months : [];
@@ -167,7 +170,8 @@
           render();
           // The clock may have advanced and then paused while this response was in flight.
           const needsLatestDay = refreshPending && dlg.open && state.selectedMonth === null &&
-            !state.isError && state.lastTick > (state.days.at(-1)?.tick ?? -1);
+            !state.isError && (state.lastTick > (state.days.at(-1)?.tick ?? -1) ||
+              (state.lastRevision !== null && state.lastRevision > (state.reportRevision ?? -1)));
           refreshPending = false;
           if (needsLatestDay) loadReports();
         }
@@ -188,32 +192,35 @@
     return false;
   }
 
-  async function loadEvidence(mIdx) {
+  async function loadEvidence(mIdx, retry = false) {
     const activeSid = state.sessionId || '';
     const key = `${activeSid}:${mIdx}`;
+    if (retry && shouldRetryFiscalEvidence(state.evidenceCache[key],mIdx)) delete state.evidenceCache[key];
     if (state.evidenceCache[key]) { renderEvidence(state.evidenceCache[key], key); return; }
-    if (pendingEvidence.has(key)) return;
-    pendingEvidence.add(key);
+    if (evidenceRequests.has(key)) return evidenceRequests.get(key);
     evidenceEl.hidden = false;
     state.renderedEvidenceKey = null;
     state.renderedEvidenceRec = null;
     evidenceEl.innerHTML = '<h3>财政部月结账目核对</h3><p>正在读取月结当日的可见账目…</p>';
-    const period = encodeURIComponent(mIdx);
-    const [ledger, trace] = await Promise.allSettled([
-      fetchJson(`/api/reports/${period}/evidence`),
-      fetchJson(`/api/reports/observations/month/${period}`)
-    ]);
-    pendingEvidence.delete(key);
-    if (state.sessionId !== activeSid) return;
-    const receipt = ledger.status === 'fulfilled' && ledger.value?.session_id === activeSid
-      ? ledger.value : {available:false, _err:ledger.reason?.message};
-    const verified = trace.status === 'fulfilled' && trace.value?.session_id === activeSid
-      ? trace.value.observations : [];
-    const expectedSource = state.observedMonths.find(row => row.period_index === mIdx)?.source_id;
-    const observation = Array.isArray(verified) && verified.find(row =>
-      expectedSource && row?.period_index === mIdx && row.complete && row.source_id === expectedSource);
-    state.evidenceCache[key] = {...receipt, observation};
-    if ((state.sessionId || '') === activeSid && targetEvidenceMonth() === mIdx && state.evidenceOpen) renderEvidence(state.evidenceCache[key], key);
+    const task = (async () => {
+      const period = encodeURIComponent(mIdx);
+      const [ledger, trace] = await Promise.allSettled([
+        fetchJson(`/api/reports/${period}/evidence`),
+        fetchJson(`/api/reports/observations/month/${period}`)
+      ]);
+      if (state.sessionId !== activeSid) return;
+      const receipt = ledger.status === 'fulfilled' && ledger.value?.session_id === activeSid
+        ? ledger.value : {available:false, _err:ledger.reason?.message};
+      const verified = trace.status === 'fulfilled' && trace.value?.session_id === activeSid
+        ? trace.value.observations : [];
+      const expectedSource = state.observedMonths.find(row => row.period_index === mIdx)?.source_id;
+      const observation = Array.isArray(verified) && verified.find(row =>
+        expectedSource && row?.period_index === mIdx && row.complete && row.source_id === expectedSource);
+      state.evidenceCache[key] = {...receipt, observation};
+      if ((state.sessionId || '') === activeSid && targetEvidenceMonth() === mIdx && state.evidenceOpen) renderEvidence(state.evidenceCache[key], key);
+    })();
+    evidenceRequests.set(key, task);
+    try { await task; } finally { evidenceRequests.delete(key); }
   }
 
   function syncMonthSelect() {
@@ -243,17 +250,18 @@
       ? '<p>这里只列月结当日财政部最近可见的最多 200 笔记录，小计仅涵盖列出的账目。</p>'
       : '<p>这里列出月结当日财政部有权查看的已入账记录。</p>';
     const sample = rec?.observation;
+    const retry = shouldRetryFiscalEvidence(rec, mIdx) ? '<button type="button" class="rep-btn" data-retry-evidence>重试读取</button>' : '';
     const source = sample
       ? `<p class="fr-attr-muted">统计原档 · 第 ${esc(sample.from_tick)}–${esc(sample.to_tick)} 日，共 ${esc(sample.sample_count)} 天，来源 <code>${esc(sample.source_id)}</code>。</p>`
       : '<p class="fr-attr-muted">该期月度统计原档暂不可核对。</p>';
     if (!rec || rec.available === false) {
-      evidenceEl.innerHTML = `<h3>第 ${esc(mIdx)} 月财政部账目核对</h3>${source}${scopeNote}<p>${esc(rec?._err || '该期凭据读取失败。')}</p>`;
+      evidenceEl.innerHTML = `<h3>第 ${esc(mIdx)} 月财政部账目核对</h3>${source}${scopeNote}<p>${esc(rec?._err || '该期凭据读取失败。')}</p>${retry}`;
       state.renderedEvidenceKey = key;
       state.renderedEvidenceRec = rec;
       return;
     }
     const html = hasCharts() ? window.ReportCharts.evidence(rec) : '<p>凭据展示暂未载入，请重新打开。</p>';
-    evidenceEl.innerHTML = `<h3>第 ${esc(mIdx)} 月财政部账目核对</h3>${source}${scopeNote}${html}`;
+    evidenceEl.innerHTML = `<h3>第 ${esc(mIdx)} 月财政部账目核对</h3>${source}${scopeNote}${html}${retry}`;
     state.renderedEvidenceKey = key;
     state.renderedEvidenceRec = rec;
   }
@@ -342,6 +350,10 @@
   }
 
   document.addEventListener('click', (e) => {
+    if (e.target.closest('[data-retry-evidence]')) {
+      loadEvidence(targetEvidenceMonth(),true);
+      return;
+    }
     const btn = e.target.closest('[data-open-report]');
     if (!btn) return;
     state.lastTrigger = btn;
@@ -358,10 +370,7 @@
     if (auditBtn.disabled || state.months.length === 0) return;
     state.evidenceOpen = !state.evidenceOpen;
     if (state.evidenceOpen) {
-      const month = targetEvidenceMonth();
-      const key = `${state.sessionId}:${month}`;
-      if (shouldRetryFiscalEvidence(state.evidenceCache[key], month)) delete state.evidenceCache[key];
-      loadEvidence(month);
+      loadEvidence(targetEvidenceMonth(),true);
     }
     else { state.renderedEvidenceKey = null; state.renderedEvidenceRec = null; evidenceEl.hidden = true; }
   });
@@ -386,6 +395,9 @@
       ? detail.tick
       : (detail.snapshot && typeof detail.snapshot.tick === 'number' && Number.isFinite(detail.snapshot.tick) ? detail.snapshot.tick : null);
     const tickChanged = tickVal !== null && tickVal !== state.lastTick;
+    const revision = detail.snapshot?.revision ?? null;
+    const revisionChanged = revision !== null && revision !== state.lastRevision;
+    state.lastRevision = revision;
     if (tickVal !== null) state.lastTick = tickVal;
     if (sidChanged && dlg.open) {
       if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
@@ -393,7 +405,7 @@
       loadReports({ force: true });
       return;
     }
-    if (dlg.open && state.selectedMonth === null && tickChanged && !refreshTimer) {
+    if (dlg.open && state.selectedMonth === null && (tickChanged || revisionChanged) && !refreshTimer) {
       refreshTimer = setTimeout(() => { refreshTimer = null; if (dlg.open) loadReports(); }, 120);
     }
   });

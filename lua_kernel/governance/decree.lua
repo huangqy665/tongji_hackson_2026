@@ -15,7 +15,7 @@ local function notify(world, decree, event_type)
     end
     if hit then
       recipients[#recipients+1]=id
-      world.pending_wakeups[id]=true
+      require('world.events').wake(world,id)
       local inbox=world.agents[id].inbox
       inbox[#inbox+1]={sender=decree.issuer,receiver=id,type=event_type,decree_id=decree.id,
         decree_version=decree.version,expiry_tick=decree.expiry_tick,
@@ -60,7 +60,7 @@ function M.get_registered_dictionary(world)
     goal_types = { "boost_industrial_output", "ensure_food_supply", "stabilize_finance", "raise_employment" },
     hard_constraint_types = { "max_tax_rate", "max_fiscal_spend", "min_food_budget", "forbid_action" },
     soft_priority_types = { "industrial_priority", "food_security_priority", "fiscal_discipline", "social_stability" },
-    action_types = { "produce_invest", "resource_transfer", "budget_allocation", "contract_org", "admin_execution", "info_report" }
+    action_types = { "produce_invest", "resource_transfer", "budget_allocation", "contract_org", "admin_execution", "info_report", "loan", "loan_repayment", "plan_review" }
   }
 end
 

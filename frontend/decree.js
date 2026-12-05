@@ -79,9 +79,10 @@
       }
       checkStale();
     }
-    const payload = (!M.legacy && M.sid && body && typeof body === 'object' && !Object.prototype.hasOwnProperty.call(body, 'session_id'))
+    const basePayload = (!M.legacy && M.sid && body && typeof body === 'object' && !Object.prototype.hasOwnProperty.call(body, 'session_id'))
       ? { ...body, session_id: M.sid }
       : body;
+    const payload = { ...basePayload, command_id: globalThis.crypto?.randomUUID?.() || `decree-${Date.now()}-${Math.random().toString(36).slice(2)}` };
     const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     const j = await r.json().catch(() => ({}));
     checkStale();
@@ -208,7 +209,7 @@
   };
   const drawRecs = () => {const recordList = M.list.length
     ? h('ul', { class: 'dd-li' }, ...[...M.list].reverse().map(d => h('li', { class: 'dd-it' }, h('span', { class: 'dd-id' }, fileNumber(d.id)), h('span', { class: 'dd-tx', title: d.raw_text }, d.raw_text),
-      h('span', { class: 'dd-pill dd-s-' + d.status }, (STATUS[d.status] || '办理中') + (d.status !== 'draft' && d.version ? ` · 第${d.version}版` : '')))))
+      h('span', { class: 'dd-pill dd-s-' + d.status }, (STATUS[d.status] || '办理中') + (d.status !== 'draft' && d.version ? ` · 第${d.version}版` : '') + (d.error ? ' · '+(window.GameText?.narrative(d.error) || d.error) : '')))))
     : h('p', { class: 'dd-n' }, '尚无政令记录。');
     const open = Boolean(recs.querySelector('details[open]'));
     recs.replaceChildren(...(inScreen() ? [h('details',{class:'dd-sec dd-history',open},h('summary',{},'政令记录 · '+M.list.length),recordList)] : [h('div',{class:'dd-l'},'政令记录'),recordList]));

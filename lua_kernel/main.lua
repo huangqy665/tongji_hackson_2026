@@ -47,10 +47,12 @@ end
 function Kernel.confirm_decree(decree_id, confirmed_interpretation)
   local interp = as_table(confirmed_interpretation)
   if W.paused then
-    W.ledger.player_queue[#W.ledger.player_queue + 1] = { type = "confirm_decree", decree_id = decree_id, interpretation = interp }
-    return JSON.encode({ ok = true, queued = true, queue = "player_queue", decree_version = W.decrees.version })
+    local command_id='confirm:'..tostring(decree_id)
+    W.ledger.player_queue[#W.ledger.player_queue + 1] = { type = "confirm_decree", decree_id = decree_id, interpretation = interp,command_id=command_id }
+    return JSON.encode({ ok = true, queued = true, queue = "player_queue", decree_id=decree_id,command_id=command_id,decree_version = W.decrees.version })
   end
   local res = Decree.confirm_decree(W, decree_id, interp)
+  res.decree_id=res.decree_id or decree_id
   if res.ok then
     Ledger.record_link(W, {
       from = "player_leader",
@@ -146,7 +148,9 @@ function Kernel.enqueue_player_command(cmd)
     return JSON.encode({ ok = false, reason = "credit_not_player_command" })
   end
   if parsed.type == "assign_office" then
-    return JSON.encode(run_player_cmd(parsed))
+    local result=run_player_cmd(parsed)
+    result.command_id=parsed.command_id or parsed.request_id; result.command_type=parsed.type
+    return JSON.encode(result)
   end
   if parsed.type == "arbitrate" and parsed.arbiter_id ~= nil and parsed.arbiter_id ~= "player_leader" then
     return JSON.encode({ ok = false, reason = "invalid_player_arbiter" })
@@ -160,7 +164,12 @@ function Kernel.enqueue_player_command(cmd)
       pending_count = #W.ledger.player_queue
     })
   end
-  return JSON.encode(run_player_cmd(parsed))
+  local result=run_player_cmd(parsed)
+  result.command_id=parsed.command_id or parsed.request_id
+  result.request_id=parsed.request_id or result.request_id
+  result.decree_id=parsed.decree_id or result.decree_id
+  result.command_type=parsed.type
+  return JSON.encode(result)
 end
 
 -- 接口 5b：set_paused(bool) -> 暂停冻结；恢复瞬间严格“先玩家、后 AI”排空队列
@@ -171,7 +180,12 @@ function Kernel.set_paused(flag)
   local drained = { player_results = {}, ai_results = {}, decision_receipts = {} }
   if was_paused and not W.paused then
     for _, cmd in ipairs(W.ledger.player_queue) do
-      drained.player_results[#drained.player_results + 1] = protected(run_player_cmd, cmd)
+      local result=protected(run_player_cmd, cmd)
+      result.command_id=cmd.command_id or cmd.request_id or (cmd.decree_id and 'confirm:'..cmd.decree_id)
+      result.request_id=cmd.request_id or result.request_id
+      result.decree_id=cmd.decree_id or result.decree_id
+      result.command_type=cmd.type
+      drained.player_results[#drained.player_results + 1] = result
     end
     W.ledger.player_queue = {}
 
@@ -195,6 +209,10 @@ function Kernel.set_paused(flag)
           candidate_id = item.candidate_id, ai_result_index = #drained.ai_results + 1
         }
       end
+      result.request_id=item.request_id or result.request_id
+      result.agent_id=item.agent_id or item.actor_id or item.arbiter_id or result.agent_id
+      result.candidate_id=item.candidate_id or result.candidate_id
+      result.ai_result_index=#drained.ai_results+1
       drained.ai_results[#drained.ai_results + 1] = result
     end
     W.ledger.ai_queue = {}
@@ -216,6 +234,10 @@ end
 
 function Kernel.get_agent_view(agent_id, history_limit)
   return JSON.encode(World.build_agent_view(W, agent_id, history_limit), { indent = true })
+end
+
+function Kernel.get_world_events(viewer_id, after_cursor, limit)
+  return JSON.encode(require("world.events").read(W, viewer_id, after_cursor, limit))
 end
 
 function Kernel.get_snapshot()
@@ -361,6 +383,49 @@ end
 
 function Kernel.get_trace(query, agent_id)
   return JSON.encode(Reports.trace(W, as_table(query), agent_id))
+end
+
+function Kernel.wake_agent(agent_id)
+  local agent=W.agents[agent_id]
+  if not agent then return JSON.encode({ok=false,reason='unknown_agent'}) end
+  if agent.active and W.pending_wakeups[agent_id] then return JSON.encode({ok=true,agent_id=agent_id,idempotent_hit=true}) end
+  return JSON.encode(require('agents.actions').wake(W,agent_id))
+end
+function Kernel.get_events(cursor,limit)
+  return JSON.encode(require('world.events').page(W,cursor,limit))
+end
+function Kernel.get_agent_ledger_page(agent_id,tick,cursor,limit)
+  return JSON.encode(Reports.agent_ledger_page(W,agent_id,tick,cursor,limit))
+end
+
+-- A monotonic same-day view version. Internal candidate-cache bookkeeping is not
+-- a gameplay mutation; retries of committed requests retain the same revision.
+local mutating={'reset','begin_decision','end_decision','submit_decree','confirm_decree',
+  'apply_decision','counter_proposal','arbitrate_proposal','propose_credit','confirm_credit',
+  'repay_credit','enqueue_player_command','set_paused','step_tick','assign_office',
+  'amend_decree','repeal_decree','wake_agent','generate_candidates'}
+for _,name in ipairs(mutating) do
+  local key,original=name,Kernel[name]
+  Kernel[key]=function(...)
+    local old_paused=W.paused; local old_tick=W.tick; local event_count=#W.events
+    local args={...}
+    local inflight=key=='end_decision' and W.decisions_in_flight and W.decisions_in_flight[args[1]]
+    local result=JSON.decode(original(...))
+    local changed=(result.ok==true and not result.idempotent_hit)
+      or (key=='submit_decree' and result.status=='pending_interpretation')
+    if key=='set_paused' then changed=old_paused~=W.paused
+    elseif key=='step_tick' then changed=old_tick~=W.tick
+    elseif key=='end_decision' then changed=inflight~=nil
+    elseif key=='generate_candidates' then changed=false end
+    -- Confirmations apply policy to open commitments before any AI queue runs.
+    if changed or key=='generate_candidates' then require('world.projects').refresh_all(W) end
+    if #W.events~=event_count then changed=true end
+    require('world.events').normalize(W)
+    if changed then W.revision=(W.revision or 0)+1 end
+    result.revision=W.revision or 0
+    if result.snapshot then result.snapshot=World.build_snapshot(W) end
+    return JSON.encode(result)
+  end
 end
 
 return Kernel

@@ -1,35 +1,60 @@
 # 本地游戏接口
 
-玩家入口为 `/studio/`。HTTP 服务与网页同源，JSON 请求使用 `Content-Type: application/json`。各客户端共享一局 A 内核和一个时钟，首次读取状态时启动。1× 时每五秒推进一个游戏日，5× 时每秒推进一日。所有档位均按日依次结算。
+玩家入口为 `/studio/`。网页与 HTTP 服务同源，默认端口 4173。Lua 加载内核时创建本局世界；Node 接用此世界、保存唯一时钟，Python 只返回候选选择。首次读取状态或建立状态流后开始计时。1× 每五秒推进一个游戏日，5× 每秒推进一日。连接、重连或刷新页面都复用当前局，确认重新开局才会在运行中的服务内替换世界。
 
-| 调用 | 用途及返回 |
+## 路由
+
+| 调用 | 用途 |
 | --- | --- |
-| `GET /api/state` | `{session_id,snapshot,speed,events,decrees,regional_offices}`。speed 是 1 至 5 的整数。regional_offices 将地区 id 映射到地方治理主体 id 数组，由 A 的地方主体辖区视野生成。 |
-| `GET /api/governance` | 当前局号、tick 及 A 的人物、职务、机构、制度关系和类型。制度边有方向和有效状态。近期实际往来另取自快照。 |
-| `GET /api/reports` | 当前局的 `{session_id,days,months,historical_samples}`。days 保存国库逐日余额、可用与预留。months 保存月结事件及三区月末读数。historical_samples 是 A 在前十个游戏年按日结算后形成的月度、年度统计，含实际收支合计、日均值和样本天数。 |
-| `GET /api/reports/observations/:period/:index` | period 为 month 或 year，期数从 1 起。按 A 的 source_id 回查，返回当前局号与 observations。正在进行的期间可有部分样本，尚未取样返回 404。 |
-| `GET /api/reports/:monthIndex/evidence` | 返回月结当日财政部可见的已入账记录、局号和取证状态。possibly_truncated 为真表示内核最近 200 笔的读取上限可能截断了当天明细。全月收支见 historical_samples。 |
-| `GET /api/agents/:id` | 主体视野，含 `agent_id,agent_name,clearance,visible_state,confirmed_deltas,execution_results`。 |
-| `POST /api/pause` | `{paused:true或false}`，返回最新 state。 |
-| `POST /api/speed` | `{speed:2}`，接受 1 至 5 的整数。改变速度保留当日进度；暂停期间可预选恢复后的速度。返回最新 state。 |
-| `POST /api/reset` | `{}`，重新开局、恢复 1× 并返回 state。 |
-| `POST /api/decrees` | `{text:"政令原文"}`，返回 `{decree,registered_dictionary}`；草案 ID 为 `decree.id`。 |
-| `POST /api/decrees/:id/confirm` | `{interpretation:{goals:["raise_employment"],hard_constraints:[{type:"max_tax_rate",limit:0.15}],duration_ticks:90}}`。返回 `{ok,queued?,decree_version?}`。目标可多选，约束可为空。 |
+| `GET /api/state` | 整局状态，含 `session_id`、`state_sequence`、`snapshot`、`speed`、`events`、`decrees`、`regional_offices` 和 `decision_runtime`。政令字典见 `registered_dictionary`。地区到地方治理主体的映射由 A 的辖区视野生成。 |
+| `GET /api/stream` | SSE 状态流，事件名为 `state`，每条消息携带完整整局状态。也可以轮询 `/api/state`。 |
+| `GET /api/governance` | 当前局号、游戏日、A 登记的人物、职务、机构、带方向和有效状态的制度关系及关系类型。近期实际往来另取自 `snapshot.message_links`。 |
+| `GET /api/agents/:id` | 主体有权读取的世界状态、已入账变动、执行回执和近期 `decision_history`，附 `session_id` 和 `revision`。信贷参与者还可读取其可见信用头寸。 |
+| `POST /api/agents/:id/wake` | 请求激活或重新评估已注册的主体，返回整局状态。 |
+| `GET /api/reports` | 当前局号、`revision`、`days`、`months` 和 `historical_samples`。依次提供服务端国库日样本、月结事件及三区月末读数、Lua 内核形成的月度和年度观测。 |
+| `GET /api/reports/observations/:period/:index` | `period` 为 `month` 或 `year`，期数从 1 起。按 `source_id` 回查 A 的原始统计，返回 `session_id` 和 `observations`。进行中的期间可有部分样本，尚无观测返回 404。 |
+| `GET /api/reports/:monthIndex/evidence` | 月结时归档的财政部当日可见账目，含局号、游戏日、主体、`available` 与 `entries`。完整归档带 `complete: true`。 |
+| `POST /api/pause` | `paused` 为布尔值，返回整局状态。 |
+| `POST /api/speed` | `speed` 为 1 至 5 的整数。保留当日进度，暂停期间可预选恢复后的速度。 |
+| `POST /api/reset` | 对应玩家确认「重新开局」。取消旧局任务，替换 Lua 世界，重置速度为 1×，返回新局号与状态。 |
+| `POST /api/decrees` | `text` 为政令原文，返回 `decree` 和 `registered_dictionary`，新草案编号为 `decree.id`。 |
+| `POST /api/decrees/:id/confirm` | `interpretation` 为玩家核对的结构化条款，返回 Lua 的确认或排队回执。 |
 
-`snapshot` 的实际字段见 `lua_kernel/world/world.lua` 的 `build_snapshot`。`agents_status` 带 id、name、system_group、active、state。`message_links` 是最近实际发生的有向互动，可包含 29 主体之外的玩家；关系的起点、终点、文字为 from、to、label。`regions` 为三区数组。`macro` 包含 treasury_balance、treasury_locked、treasury_available 及各项国家指标。`events` 是近期内核事件，至少含 id、type、tick、summary。`decrees` 中每项有 id、raw_text、status、version，状态含 draft、queued、active、expired、repealed。
+所有 POST 使用 `Content-Type: application/json`。新客户端应发送当前 `session_id` 和唯一 `command_id`。重试时沿用原编号和请求内容，同局保留的成功回执可直接重放；同编号不同内容或过期局号返回 409。重开后重发旧局的重开命令也会返回 409。兼容既有调用时可以省略这两个字段。
 
-本阶段由玩家手动选择草案的结构化解释，目标和约束使用内核在 registered_dictionary 返回的词典。暂停期间确认的命令排队，恢复后的结果以服务返回为准。A 阶段二支持指定地区和生效日、中央裁决及执行追溯。当前 HTTP 接口开放全国政令和有效期限。自由文本的自动解释、Jev 主体决策、玩家直接裁决暂未接入。
+## 政令解释
 
-### C 与 B 的联调边界
+HTTP 接受 `goals`、`hard_constraints`、`soft_priorities`、`duration_ticks` 和 `replaces_decree_id`，按内核字典校验。例如，确认草案时可发送以下请求体，并附上本局的命令编号与局号。
 
-本地服务在 A 完成日结后采样，一天只留一条财政记录；同一天的授权更新覆盖本日值。自开局第 0 日起最多保留 3,601 个日期和 120 份月报，按原型十年窗口滚动。报告存于当前服务进程；重开清档并更换 session_id。月报凭据独立于近期事件列表保存。available 为 true 且 entries 为空表示当日无可见记录；available 为 false 且 entries 为 null 表示取证失败。不存在或已移出窗口的月份返回 404。
+```json
+{
+  "interpretation": {
+    "goals": ["stabilize_finance"],
+    "hard_constraints": [{"type": "forbid_action", "action_type": "loan"}],
+    "soft_priorities": {"fiscal_discipline": 0.8},
+    "duration_ticks": 90
+  }
+}
+```
 
-新网页创建和签发政令时随请求发送 `session_id`。本地服务在同一条指令队列内核对局号；局号不符返回 409，指令不会写入 Lua。旧客户端可以省略该字段。新网页连接没有局号的旧服务时，会在签发前重新核对草案原文、编号与状态；旧服务无法对重开和签发提供同等的原子校验。
+`loan`（新增贷款）与 `loan_repayment`（偿还旧债）独立受约束。`produce_invest` 新禁令对已开工项目触发主体复核。玩家手动核对结构化草案，自动自然语言解释尚未接入。Lua 支持的指定地区、未来生效日、任职和中央裁决等能力，部分还需通过独立内核接口操作。
 
-浏览器以 `game-state` 事件接收整局状态，game-state 的 detail 与上述 state 响应一致。B 接入推送时，可以在现有接收入口提供同一份状态并保留 session_id 的重开语义。实际决策理由和版本由 B 提供，A 校验的账本与执行状态继续作为数值来源。主体视野用于查看该机构有权看到的记录，前端不能把不同主体的明细合并后再称为某个主体所见。近期机构账目与月结归档各自标明取数范围。
+草案创建、玩家确认、Lua 激活与部门实际执行属于不同阶段。暂停期间确认的政令进入玩家队列，恢复时先处理玩家命令，再复核 AI 队列。政令状态包括 `draft`、`queued`、`active`、`expired`、`repealed`。
 
-### 字段对照
+## 决策与状态版本
 
-- `snapshot.date` 是日期；`snapshot.tick` 从 0 起。`agents_status[].system_group` 常量为 central_political、administrative、supervision_stats、local_gov、economic_org、social_class。状态有 IDLE、DECIDING、WAITING_APPROVAL、PENDING_EXECUTION、EXECUTING；`active` 表示该主体是否已激活。`message_links` 的玩家 ID 为 player_leader。
-- 地区含 name、population、satisfaction、food_shortage 与 inventory（production_goods、survival_goods）。macro 另含 gdp、tax_rate、price_index、employment_rate、industrial_output、agricultural_output、food_shortage、avg_satisfaction。税率、就业率是 0～1 的比例。主体 `visible_state` 含 accounts、regions、macro、active_decrees、active_plans，已记账变动在 confirmed_deltas；执行记录在 execution_results。
-- 词典的 `goal_types` 含 boost_industrial_output、ensure_food_supply、stabilize_finance、raise_employment。`hard_constraint_types` 含 max_tax_rate、max_fiscal_spend、min_food_budget、forbid_action。前三种使用数值 `limit`（税率为 0～1），forbid_action 使用 `action_type`，来自词典的 `action_types`。`POST /api/decrees` 的原始草案状态为 PENDING_CONFIRM，随后 `GET /api/state` 的列表使用表中小写状态。存在草案时，state 也带 registered_dictionary。
+`decision_runtime` 提供 `mode`、`worker_status`、`last_error`、`in_flight`、`pending`、`queued`、`per_agent_tick_limit` 和 `recent_decisions`。默认 `mode=local`。Python 决策服务就绪后才会处理主体候选。每条记录的 `decision_source` 和 `model` 标明实际来源；单一合法候选可由本地直接选定，无合法候选记录为 `lua_rules`／`blocked`。
+
+每主体同时最多一个在途请求，每游戏日最多启动四次，超出频次的唤醒会合并。模型等待按现实时间计算，位于 Lua 写入队列之外。近期记录包括请求、局号、主体、触发原因、游戏日、候选、决策依据及应用状态。判定是否完成交易要看 Lua 的实际回执，如 `queued`、`committed` 或 `rejected`。
+
+浏览器通过 `window.acceptGameState(state)` 或 `game-state-input` 接收外部整局状态，HTTP 与 SSE 回包走同一条校验路径，通过后再发出内部 `game-state` 通知。同局发生多次写入时使用 `snapshot.revision` 区分同日变化，`state_sequence` 表示宿主状态顺序。界面会过滤已退出局号的回复和滞后的同局状态。主体视野和当期报告都可能在同一日变化，缓存应核对局号、日数与修订号。
+
+## 事件与报告
+
+事实事件通过 `get_events` 的游标采集，涵盖即时政令、决策、项目、信用和日历变化。服务端为慢 SSE 客户端保留最新待发送状态。可追溯的来源编号用于核对同一记录或同一观测期间。
+
+`days` 最多保留 3601 个日期，`months` 最多保留 120 份月报。`historical_samples.months` 和 `.years` 记录开局后十个游戏年内的按日结算观测，包括国库流入、流出合计和余额、可用余额、就业率、物价指数的日均值。用 `sample_count`、`from_tick`、`to_tick` 和 `complete` 区分已结期与当期累计。
+
+月结取证使用 `get_agent_ledger_page`，分页取全采样时刻财政部可见的当日已入账记录，不含采样之后发生的同日交易。成功取证返回 `available: true, complete: true`，`entries: []` 表示该时刻没有可见记录。取证失败返回 `available: false, entries: null`。前端可重试临时 HTTP 错误。所有报告和归档均在本局服务进程内保存。
+
+主体、地区和宏观字段见[内核说明](../lua_kernel/README.md)。项目可能处于 `ACTIVE`、`BLOCKED`、`REVIEW_REQUIRED`、`SUSPENDED`、`COMPLETED` 或 `CANCELLED`；执行回执记录实际缺料、剩余锁款和复核情况。跨层调用见[统合协议](integration-protocol.md)。

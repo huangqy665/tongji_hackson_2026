@@ -3,7 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "start": "node server/main.mjs"
+    "start": "node server/main.mjs",
+    "test": "node --test tests/node_frontend.mjs tests/node_integration.mjs"
   },
   "engines": {
     "node": ">=18"
