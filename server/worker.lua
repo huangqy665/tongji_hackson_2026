@@ -9,6 +9,7 @@ local commands = {
   step_tick = kernel.step_tick,
   reset = kernel.reset,
   submit_decree = kernel.submit_decree,
+  validate_decree = kernel.validate_decree,
   confirm_decree = kernel.confirm_decree,
   generate_candidates = kernel.generate_candidates,
   apply_decision = kernel.apply_decision,

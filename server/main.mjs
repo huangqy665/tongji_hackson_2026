@@ -2,6 +2,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { openKernel } from './kernel.mjs';
 import { Game, RequestError } from './game.mjs';
 import { DecisionWorker } from './decision-worker.mjs';
@@ -119,6 +120,38 @@ async function readBody(request) {
   }
 }
 
+function decreeCommand(data, fields) {
+  if (typeof data.session_id !== 'string' || typeof data.command_id !== 'string') {
+    throw new RequestError(400, '政令操作需要 session_id 和 command_id，请刷新游戏页面后重试');
+  }
+  if (Object.keys(data).some(key => !['session_id', 'command_id', ...fields].includes(key))) {
+    throw new RequestError(400, '政令请求含不支持的字段；签发只能引用已保存的草案 ID 和版本');
+  }
+}
+
+async function submitDecree(data) {
+  decreeCommand(data, ['text']);
+  return commands.executeDeferred(game, '/api/decrees', data, enqueue,
+    async () => {
+      const preview = await game.submit(data.text);
+      return {
+        id: preview.draft.draft_id,
+        request: { type: 'interpret_decree', run_id: preview.session_id, request_id: randomUUID(),
+          timeout_ms: 5000, draft_revision: preview.draft.draft_revision,
+          native: { decree: preview.decree }, dictionary: preview.registered_dictionary },
+      };
+    },
+    async prepared => {
+      try { return await worker.interpret(prepared.request); }
+      catch { return { status: 'error' }; }
+    },
+    async (prepared, reply) => {
+      const request = prepared.request;
+      if (reply.request_id !== request.request_id) reply = { status: 'error' };
+      return game.drafts.attach(prepared.id, request.run_id, request.draft_revision, reply);
+    });
+}
+
 async function api(method, url, data) {
   if (method === 'GET') {
     if (url === '/api/state') {
@@ -130,12 +163,21 @@ async function api(method, url, data) {
     if (evidence) return game.reportEvidence(Number(evidence[1]));
     const agent = url.match(/^\/api\/agents\/([\w-]+)$/);
     if (agent) return game.agent(agent[1]);
+    const draft = url.match(/^\/api\/decrees\/([\w-]+)\/draft$/);
+    if (draft) return game.draft(draft[1]);
   }
   if (method === 'POST') {
     return commands.execute(game, url, data, async commandId => {
+    const draft = url.match(/^\/api\/decrees\/([\w-]+)\/draft$/);
+    if (draft) {
+      decreeCommand(data, ['draft_revision', 'interpretation', 'acknowledge_warnings', 'scope_confirmed']);
+      return game.saveDraft(draft[1], data.draft_revision, data.interpretation, data.acknowledge_warnings, data.scope_confirmed);
+    }
     const decree = url.match(/^\/api\/decrees\/([\w-]+)\/confirm$/);
-    if (url === '/api/decrees' || decree) {
-      return decree ? game.confirm(decree[1], data.interpretation, commandId) : game.submit(data.text);
+    if (decree) {
+      decreeCommand(data, ['draft_id', 'draft_revision']);
+      if (data.draft_id !== decree[1]) throw new RequestError(400, '草案 ID 与确认地址不一致');
+      return game.confirm(decree[1], data.draft_revision, commandId);
     }
     if (url === '/api/pause') {
       if (data.paused !== game.snapshot.paused) {
@@ -221,7 +263,9 @@ const server = http.createServer(async (request, response) => {
         return;
       }
       const data = request.method === 'POST' ? await readBody(request) : null;
-      const result = await enqueue(() => api(request.method, url.pathname, data));
+      const result = request.method === 'POST' && url.pathname === '/api/decrees'
+        ? await submitDecree(data)
+        : await enqueue(() => api(request.method, url.pathname, data));
       response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(result));
     } else if (request.method === 'GET' || request.method === 'HEAD') {
       await staticFile(url.pathname, response);

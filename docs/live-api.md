@@ -1,6 +1,6 @@
 # 本地游戏接口
 
-HTTP 与网页同源，默认 http://127.0.0.1:4173/。Node 独占一个 Lua 世界和时钟，Python 只返回候选选择。首次读取状态或建立状态流后启动运行；1× 每五秒一游戏日，5× 每秒一日。
+HTTP 与网页同源，默认 http://127.0.0.1:4173/。Node 独占一个 Lua 世界和时钟，Python 返回候选选择或未生效的政令解释。首次读取状态或建立状态流后启动运行；1× 每五秒一游戏日，5× 每秒一日。
 
 ## 路由
 
@@ -15,18 +15,21 @@ HTTP 与网页同源，默认 http://127.0.0.1:4173/。Node 独占一个 Lua 世
 | POST /api/pause | body.paused 为布尔值，返回整局状态 |
 | POST /api/speed | body.speed 为 1～5 的整数，返回整局状态 |
 | POST /api/reset | 重开、更换局号、取消旧局任务，返回新状态 |
-| POST /api/decrees | body.text 为原文，返回 decree 和 registered_dictionary |
-| POST /api/decrees/:id/confirm | body.interpretation 为玩家核对的结构化解释；返回 Lua 确认或排队回执 |
+| POST /api/decrees | body.text 为原文，创建草案并自动解释，返回完整预览 envelope |
+| GET /api/decrees/:id/draft | 获取服务端当前草案版本和完整预览 |
+| POST /api/decrees/:id/draft | 提交 draft_revision、interpretation、acknowledge_warnings；可显式提交 scope_confirmed，成功保存后版本递增 |
+| POST /api/decrees/:id/confirm | 只提交 draft_id、draft_revision 及命令元数据，确认该已保存版本；返回 Lua 确认或排队回执 |
 
-所有 POST 使用 Content-Type: application/json。新前端均发送当前 session_id 和唯一 command_id。局号过期返回 409；同局同编号同内容返回原成功回执，同编号不同内容返回 409。服务仍接受旧客户端省略这些字段，但新接入者应完整发送。重开命令重放时也会先核对旧局号，不能再次重开新世界。
+所有 POST 使用 Content-Type: application/json。新前端均发送当前 session_id 和唯一 command_id。局号过期返回 409；同局同编号同内容返回原成功回执，同编号不同内容返回 409。政令创建、修改和确认强制要求这些字段；旧的直接上传 interpretation 签发方式返回 400。其他历史操作保留旧客户端兼容。重开命令重放时也会先核对旧局号，不能再次重开新世界。
 
 ## 政令解释
 
-当前 HTTP 支持 goals、hard_constraints、soft_priorities、duration_ticks、replaces_decree_id，使用 A 的 registered_dictionary 校验。示例 interpretation：
+保存草案的 interpretation 支持 goals、scope、hard_constraints、soft_priorities、duration_ticks、replaces_decree_id，使用 A 的 registered_dictionary 及纯 validate_decree 校验。scope 的主体和地区为并集，两列表都空表示全国。示例 interpretation：
 
 ```json
 {
   "goals": ["stabilize_finance"],
+  "scope": {"agents":["commercial_bank"],"regions":[]},
   "hard_constraints": [{"type":"forbid_action","action_type":"loan"}],
   "soft_priorities": {"fiscal_discipline":0.8},
   "duration_ticks":90
@@ -37,7 +40,11 @@ loan 和 loan_repayment 是不同的正式动作。新贷款禁令不自动禁�
 
 草案创建、玩家确认、Lua 激活与部门实际执行是不同阶段。暂停期间确认进入玩家队列；恢复先执行玩家命令，再复核 AI 队列。UI 状态包括 draft、queued、active、expired、repealed。
 
-自然语言自动解释尚未接入。A 已有的指定地区、未来生效日、任职和中央裁决等能力，部分仍未开放为本轮 HTTP 玩家操作，不应向现有 confirm 接口上传未支持字段。
+自动解释使用限定规则，完整支持范围及示例见 ../B_DECREE_PIPELINE.md。返回 envelope 含 decree、draft、interpretation、diagnostics、interpreter、acknowledged、can_confirm、status、registered_dictionary、session_id。draft_revision 与 Lua 的政令 version 是两个版本：草案从 1 开始，原生待确认政令 version 为 0。
+
+保存需引用当前 draft_revision，成功后加一；过期编辑或确认返回 409，前端应 GET 最新预览。warning 需要玩家核对并保存 acknowledge_warnings=true；error 必须修正对应字段。范围解析失败且玩家明确采用当前范围时，可在保存中提交 scope_confirmed=true；该标记只处置范围错误，不能跳过其他错误或 Lua 校验。确认仅引用已保存版本，不能额外携带解释参数。
+
+解释等待在宿主队列外进行。并发重试同一创建命令只解释一次；晚到解释不能覆盖已编辑的版本，重开后旧局解释丢弃。草案保存在当前宿主进程，服务重启/重开清空；localStorage 不具有政策生效权。A 已有的未来生效日、任职和中央裁决等能力仍未开放为本轮 HTTP 玩家操作。
 
 ## 决策运行状态
 

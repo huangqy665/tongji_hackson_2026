@@ -1,8 +1,9 @@
 """JSONL decision process: python -m services.decision_worker.
 
 stdin: decide {run_id, request_id, timeout_ms, trigger_type, source, mode}
+       interpret_decree {run_id, request_id, timeout_ms, draft_revision, native, dictionary}
        cancel_run {run_id}
-stdout: ready / decision / run_cancelled / protocol_error objects, one per line.
+stdout: ready / decision / decree_interpretation / run_cancelled / protocol_error objects.
 Only A's candidate IDs are returned. This worker never loads Lua or applies an
 action. Local rules are the default. Jev requires mode=jev and configured keys.
 """
@@ -12,6 +13,7 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
 import sys
 import time
@@ -25,6 +27,7 @@ from contract.native import packet_from_lua_source
 from jev.local import LOCAL_MODEL
 from jev.openrouter import MODEL
 from jev.router import choose
+from .decree_interpreter import INTERPRETER, interpret_decree
 
 MAX_LINE_CHARS = 8 * 1024 * 1024
 MAX_COMPLETED = 512
@@ -45,6 +48,16 @@ class CancelRun(ContractModel):
     run_id: Identifier
 
 
+class InterpretDecree(ContractModel):
+    type: Literal["interpret_decree"]
+    run_id: Identifier
+    request_id: Identifier
+    timeout_ms: PositiveInt = 3000
+    draft_revision: PositiveInt = 1
+    native: JsonObject
+    dictionary: JsonObject
+
+
 @dataclass
 class Job:
     fingerprint: str
@@ -53,9 +66,10 @@ class Job:
 
 
 class DecisionWorker:
-    def __init__(self, emit, *, chooser=choose):
+    def __init__(self, emit, *, chooser=choose, interpreter=interpret_decree):
         self.emit = emit
         self.chooser = chooser
+        self.interpreter = interpreter
         self.jobs: OrderedDict[tuple[str, str], Job] = OrderedDict()
         self.active: dict[tuple[str, str], tuple[str, str]] = {}
         self.cancelled_runs: set[str] = set()
@@ -87,6 +101,9 @@ class DecisionWorker:
                 return
             await self.cancel_run(command.run_id)
             self.emit({"type": "run_cancelled", "run_id": command.run_id})
+            return
+        if raw.get("type") == "interpret_decree":
+            await self._handle_interpretation(raw)
             return
         try:
             message = Decide.model_validate(raw)
@@ -128,6 +145,64 @@ class DecisionWorker:
         self.jobs[key] = job
         self.active[agent_key] = key
         job.task = asyncio.create_task(self._execute(message, request, job))
+
+    @staticmethod
+    def _interpretation_error(message, code, text, *, status="error", retryable=False):
+        return {"type": "decree_interpretation", "run_id": message.run_id,
+                "request_id": message.request_id, "status": status, "interpreter": INTERPRETER,
+                "diagnostics": [{"code": code, "level": "error", "field": "interpretation", "message": text}],
+                "error": {"code": code, "message": text, "retryable": retryable}}
+
+    async def _handle_interpretation(self, raw):
+        try:
+            message = InterpretDecree.model_validate(raw)
+        except ValidationError:
+            identity = {key: raw[key] for key in ("run_id", "request_id") if isinstance(raw.get(key), str)}
+            self.emit({"type": "protocol_error", **identity, "error": "Invalid interpret_decree message."})
+            return
+        if message.run_id in self.cancelled_runs:
+            self.emit(self._interpretation_error(message, "run_cancelled", "该对局已取消。"))
+            return
+        fingerprint = hashlib.sha256(json.dumps(message.model_dump(mode="json"), sort_keys=True,
+                                               ensure_ascii=False).encode()).hexdigest()
+        key = (message.run_id, message.request_id)
+        prior = self.jobs.get(key)
+        if prior:
+            if prior.fingerprint != fingerprint:
+                self.emit(self._interpretation_error(message, "request_id_conflict", "同一请求 ID 不能用于不同内容。"))
+            elif prior.response is not None:
+                self.emit(dict(prior.response))
+            return
+        job = Job(fingerprint)
+        self.jobs[key] = job
+        job.task = asyncio.create_task(self._execute_interpretation(message, job))
+
+    async def _execute_interpretation(self, message, job):
+        response = None
+        try:
+            async with asyncio.timeout(message.timeout_ms / 1000):
+                result = await asyncio.to_thread(self.interpreter, message.native, message.dictionary,
+                                                run_id=message.run_id, draft_revision=message.draft_revision)
+                if inspect.isawaitable(result):
+                    result = await result
+            response = {**result, "type": "decree_interpretation", "run_id": message.run_id,
+                        "request_id": message.request_id, "status": "ok", "interpreter": INTERPRETER}
+        except TimeoutError:
+            response = self._interpretation_error(message, "interpretation_timeout", "规则解释超过现实时间限制。",
+                                                   status="timeout", retryable=True)
+        except asyncio.CancelledError:
+            return
+        except (ValidationError, ContractMismatchError, ValueError, KeyError, TypeError):
+            response = self._interpretation_error(message, "invalid_decree_input", "原始草案或注册词典无法通过校验。")
+        except Exception as exc:
+            print(f"decree_interpreter failure: {type(exc).__name__}", file=sys.stderr, flush=True)
+            response = self._interpretation_error(message, "interpretation_error", "规则解释服务执行失败；可重试。",
+                                                   retryable=True)
+        finally:
+            if response is not None and message.run_id not in self.cancelled_runs:
+                job.response = response
+                self.emit(response)
+            self._trim()
 
     async def _execute(self, message, request, job):
         key = (message.run_id, message.request_id)
@@ -208,7 +283,7 @@ async def main():
         sys.stderr.reconfigure(encoding="utf-8")
     worker = DecisionWorker(emit_json)
     emit_json({"type": "ready", "protocol_version": "1", "modes": ["local", "jev"],
-               "default_mode": "local"})
+               "default_mode": "local", "capabilities": ["decide", "interpret_decree", "cancel_run"]})
     while True:
         line = await asyncio.to_thread(sys.stdin.readline, MAX_LINE_CHARS + 1)
         if not line:

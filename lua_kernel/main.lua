@@ -43,6 +43,11 @@ function Kernel.submit_decree(raw_text)
   return JSON.encode(Decree.submit_decree(W, raw_text, "player_leader"))
 end
 
+-- Pure preview validation. Does not activate, enqueue, or advance world revision.
+function Kernel.validate_decree(decree_id, interpretation)
+  return JSON.encode(Decree.validate_draft(W, decree_id, interpretation))
+end
+
 -- 接口 2：confirm_decree(decree_id, confirmed_interpretation)
 function Kernel.confirm_decree(decree_id, confirmed_interpretation)
   local interp = as_table(confirmed_interpretation)
@@ -234,10 +239,6 @@ end
 
 function Kernel.get_agent_view(agent_id, history_limit)
   return JSON.encode(World.build_agent_view(W, agent_id, history_limit), { indent = true })
-end
-
-function Kernel.get_world_events(viewer_id, after_cursor, limit)
-  return JSON.encode(require("world.events").read(W, viewer_id, after_cursor, limit))
 end
 
 function Kernel.get_snapshot()

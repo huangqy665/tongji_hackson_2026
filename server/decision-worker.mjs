@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 
-/** This process only chooses candidates. It never imports or starts a Lua world. */
+/** Candidate decisions and pure decree interpretations; this process never starts Lua. */
 export class DecisionWorker {
   constructor(cwd, { python = process.env.PYTHON_BIN } = {}) {
     this.cwd = cwd;
@@ -48,10 +48,13 @@ export class DecisionWorker {
           this.status = 'ready'; this.lastError = null;
           finish(true); this.onReady?.(); return;
         }
-        if (reply.type !== 'decision') return;
+        if (!['decision', 'decree_interpretation', 'protocol_error'].includes(reply.type)) return;
         const job = this.pending.get(reply.request_id);
         if (!job) return; // A cancelled run or a late timeout result.
         clearTimeout(job.timer); this.pending.delete(reply.request_id);
+        if (reply.type === 'protocol_error' || reply.type !== job.responseType || reply.run_id !== job.run_id) {
+          job.reject(Error('Python 回执类型或对局关联不一致')); return;
+        }
         job.resolve(reply);
       });
       this.child.on('error', error => { this.fail('无法启动决策进程：' + error.message); finish(false); });
@@ -80,7 +83,21 @@ export class DecisionWorker {
           error: { code: 'host_timeout', message: '决策超过真实时间期限，模拟继续运行' } });
       }, request.timeout_ms + 1000);
       timer.unref?.();
-      this.pending.set(request.request_id, { resolve, reject, timer, run_id: request.run_id });
+      this.pending.set(request.request_id, { resolve, reject, timer, run_id: request.run_id, responseType: 'decision' });
+      this.child.stdin.write(JSON.stringify(request) + '\n');
+    });
+  }
+
+  interpret(request) {
+    if (this.status !== 'ready') return Promise.reject(Error(this.lastError || '解释服务尚未就绪'));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(request.request_id);
+        resolve({ type: 'decree_interpretation', run_id: request.run_id, request_id: request.request_id,
+          status: 'timeout', error: { code: 'host_timeout', message: '政令解释超时，可手动修订草案' } });
+      }, request.timeout_ms + 1000);
+      timer.unref?.();
+      this.pending.set(request.request_id, { resolve, reject, timer, run_id: request.run_id, responseType: 'decree_interpretation' });
       this.child.stdin.write(JSON.stringify(request) + '\n');
     });
   }
