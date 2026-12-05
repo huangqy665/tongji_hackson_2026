@@ -55,6 +55,12 @@ local function advance_active_plans(world, tick_events)
             target = target_acc,
             type = "produce_invest",
             plan_id = plan.plan_id,
+            proposal_id = plan.proposal_id,
+            reservation_id = plan.reservation_id,
+            approval_ledger_id = plan.approval_ledger_id,
+            decree_id = plan.decree_id,
+            decree_version = plan.decree_version,
+            time_cost = 1,
             transfers = transfers,
             mints_burns = {
               { account = target_acc, resource = "money", delta = -tranche, reason = "project_expenditure" },
@@ -79,6 +85,14 @@ local function advance_active_plans(world, tick_events)
               tick_events[#tick_events + 1] = {
                 tick = world.tick,
                 date = world.date,
+                plan_id = plan.plan_id,
+                parent_event_id = plan.parent_event_id,
+                proposal_id = plan.proposal_id,
+                reservation_id = plan.reservation_id,
+                approval_ledger_id = plan.approval_ledger_id,
+                decree_id = plan.decree_id,
+                decree_version = plan.decree_version,
+                ledger_id = res.ledger_entry.id,
                 type = "plan_completed",
                 actor = aid,
                 summary = string.format("%s 专项项目竣工（累计核销预算 %.1f，进度 100%%）", ag.name, plan.budget_total)
@@ -149,6 +163,7 @@ local function run_facilities(world, tick_events)
     if need > 0 then
       ratio = math.min(1.0, avail_prod / need)
     end
+    ratio = ratio * (world.regions[fac.region_id].labor_effort or 1)
     fac.utilization = round2(ratio)
 
     local cap_scale = fac.capacity / 60.0
@@ -412,7 +427,7 @@ local function detect_woken_agents(world)
   for _, aid in ipairs(world.agent_order) do
     local ag = world.agents[aid]
     if ag.active then
-      local should_wake = false
+      local should_wake = world.pending_wakeups[aid]
       for _, cond in ipairs(ag.wakeup_conditions or {}) do
         if cond.metric == "pending_budget_proposals" and pending_budget > (cond.value or 0) then
           should_wake = true
@@ -432,6 +447,7 @@ local function detect_woken_agents(world)
       end
     end
   end
+  world.pending_wakeups = {}
   return woken
 end
 

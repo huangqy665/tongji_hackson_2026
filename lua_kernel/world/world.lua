@@ -25,6 +25,7 @@ function M.new_world(seed)
     tick = 0,
     date = format_date(0),
     paused = false,
+    pending_wakeups = {},
     tick_unit = "day",
     days_per_month = 30,
     days_per_year = 360,
@@ -202,7 +203,8 @@ local function is_entry_visible(entry, agent_id, profile)
 end
 
 -- 严格权限视野过滤生成器（红线 2）
-function M.build_agent_view(world, agent_id)
+function M.build_agent_view(world, agent_id, history_limit)
+  history_limit = math.max(0, tonumber(history_limit) or 50)
   local agent = world.agents[agent_id]
   if not agent then
     return { error = "unknown_agent:" .. tostring(agent_id) }
@@ -251,21 +253,33 @@ function M.build_agent_view(world, agent_id)
   end
 
   -- 2. confirmed_deltas（仅已 COMMITTED 且对该主体可见的账本变更，绝不泄露 LOCKED 预留）
-  local confirmed_deltas = {}
-  for _, entry in ipairs(world.ledger.entries) do
+  local confirmed_deltas, recent, total = {}, {}, 0
+  for index = #world.ledger.entries, 1, -1 do
+    local entry = world.ledger.entries[index]
     if is_entry_visible(entry, agent_id, profile) then
-      confirmed_deltas[#confirmed_deltas + 1] = {
-        ledger_id = entry.id,
-        parent_event_id = entry.parent_event_id,
-        tick = entry.tick,
-        date = entry.date,
-        actor = entry.actor,
-        type = entry.type,
-        status = entry.status,
-        resource_delta = entry.resource_delta,
-        summary = entry.summary
-      }
+      total = total + 1
+      if total <= history_limit then recent[#recent + 1] = entry end
     end
+  end
+  for index = #recent, 1, -1 do
+    local entry = recent[index]
+    confirmed_deltas[#confirmed_deltas + 1] = {
+      ledger_id = entry.id,
+      parent_event_id = entry.parent_event_id,
+      tick = entry.tick,
+      date = entry.date,
+      actor = entry.actor,
+      type = entry.type,
+      status = entry.status,
+      resource_delta = entry.resource_delta,
+      plan_id = entry.plan_id,
+      proposal_id = entry.proposal_id,
+      reservation_id = entry.reservation_id,
+      approval_ledger_id = entry.approval_ledger_id,
+      decree_id = entry.decree_id,
+      decree_version = entry.decree_version,
+      summary = entry.summary
+    }
   end
 
   -- 3. execution_results（仅该主体自身的执行反馈）
@@ -289,6 +303,7 @@ function M.build_agent_view(world, agent_id)
       active_plans = agent.active_plans
     },
     confirmed_deltas = confirmed_deltas,
+    total_confirmed_deltas = total,
     execution_results = execution_results
   }
 end
