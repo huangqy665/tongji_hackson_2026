@@ -76,13 +76,20 @@ async function api(method, url, data) {
       }
       return game.state();
     }
+    if (url === '/api/reports') return game.reports;
+    const evidence = url.match(/^\/api\/reports\/(\d+)\/evidence$/);
+    if (evidence) return game.reportEvidence(Number(evidence[1]));
     const agent = url.match(/^\/api\/agents\/([\w-]+)$/);
     if (agent) return game.agent(agent[1]);
   }
   if (method === 'POST') {
-    if (url === '/api/decrees') return game.submit(data.text);
     const decree = url.match(/^\/api\/decrees\/([\w-]+)\/confirm$/);
-    if (decree) return game.confirm(decree[1], data.interpretation);
+    if (url === '/api/decrees' || decree) {
+      if (data.session_id !== undefined && data.session_id !== game.reports.session_id) {
+        throw new RequestError(409, '对局已变更，请核对本局草案后再提交');
+      }
+      return decree ? game.confirm(decree[1], data.interpretation) : game.submit(data.text);
+    }
     if (url === '/api/pause') {
       if (data.paused !== game.snapshot.paused) {
         await game.pause(data.paused);

@@ -1,3 +1,9 @@
+import { randomUUID } from 'node:crypto';
+
+// Ten model years of 360 days and 12 months, including the opening balance.
+const maxDays = 10 * 360 + 1;
+const maxMonths = 10 * 12;
+
 export class RequestError extends Error {
   constructor(status, message) {
     super(message);
@@ -63,16 +69,36 @@ export class Game {
   updateSnapshot(snapshot) {
     snapshot.message_links = list(snapshot.message_links);
     this.snapshot = snapshot;
+    const { tick, date, macro } = snapshot;
+    const { treasury_balance, treasury_available, treasury_locked } = macro;
+    const day = { tick, date, treasury_balance, treasury_available, treasury_locked };
+    const { days } = this.reports;
+    if (days.at(-1)?.tick === tick) {
+      days[days.length - 1] = day;
+    } else {
+      days.push(day);
+      if (days.length > maxDays) days.shift();
+    }
   }
 
   state() {
-    return { snapshot: this.snapshot, speed: this.speed, events: this.events, decrees: [...this.decrees.values()],
+    return { snapshot: this.snapshot, session_id: this.reports.session_id, regional_offices: this.regionalOffices, speed: this.speed, events: this.events, decrees: [...this.decrees.values()],
       ...(this.dictionary ? { registered_dictionary: this.dictionary } : {}) };
   }
 
   async reset() {
     const result = await this.kernel.call('reset');
+    this.reports = { session_id: randomUUID(), days: [], months: [] };
+    this.monthEvidence = new Map();
     this.updateSnapshot(result.snapshot);
+    // A restricts local government views to their jurisdictions. Keep only the IDs.
+    this.regionalOffices = {};
+    for (const agent of this.snapshot.agents_status.filter(agent => agent.system_group === 'local_gov')) {
+      const view = await this.kernel.call('get_agent_view', agent.id);
+      for (const regionId of Object.keys(view.visible_state.regions)) {
+        (this.regionalOffices[regionId] ??= []).push(agent.id);
+      }
+    }
     this.speed = 1;
     this.events = [];
     this.decrees.clear();
@@ -85,7 +111,15 @@ export class Game {
     const result = await this.kernel.call('step_tick');
     this.updateSnapshot(result.snapshot);
     for (const [index, event] of list(result.events).entries()) {
-      this.events.push({ ...event, id: event.id ?? `day-${event.tick}-${index + 1}` });
+      const entry = { ...event, id: event.id ?? `day-${event.tick}-${index + 1}` };
+      this.events.push(entry);
+      if (entry.type === 'monthly_report') {
+        this.reports.months.push(entry);
+        if (this.reports.months.length > maxMonths) {
+          this.monthEvidence.delete(this.reports.months.shift().month_index);
+        }
+        await this.recordMonthEvidence(entry);
+      }
     }
     // The unmodified kernel exposes expiry through the live agent view.
     const due = [...this.decrees.values()].filter(d => d.status === 'active' && this.snapshot.tick > d.expiry_tick);
@@ -97,6 +131,35 @@ export class Game {
     }
     if (this.events.length > 200) this.events.splice(0, this.events.length - 200);
     return this.state();
+  }
+
+  async recordMonthEvidence({ month_index, tick }) {
+    const agent_id = 'ministry_finance';
+    const receipt = { session_id: this.reports.session_id, month_index, tick, agent_id };
+    try {
+      let limit = 50;
+      let entries;
+      for (;;) {
+        const view = await this.kernel.call('get_agent_view', agent_id, limit);
+        if (view.error || !view.confirmed_deltas) throw Error('缺少主体可见账目');
+        entries = list(view.confirmed_deltas);
+        // A returns the most recent visible entries, oldest first. Expand only
+        // if the closing day's entries extend past its default 50-entry window.
+        const total = view.total_confirmed_deltas ?? entries.length;
+        if (entries[0]?.tick !== tick || entries.length < limit || limit >= total) break;
+        limit = Math.min(limit * 2, total);
+      }
+      this.monthEvidence.set(month_index, { ...receipt, available: true, entries: entries.filter(item => item.tick === tick) });
+    } catch (error) {
+      console.error('月结凭据读取失败', month_index, error.message);
+      this.monthEvidence.set(month_index, { ...receipt, available: false, entries: null });
+    }
+  }
+
+  reportEvidence(monthIndex) {
+    const evidence = this.monthEvidence.get(monthIndex);
+    if (!evidence) throw new RequestError(404, '找不到该月报');
+    return evidence;
   }
 
   async agent(id) {

@@ -29,25 +29,101 @@
     el.append(...kids.flat().filter(x => x != null && x !== false));
     return el;
   };
-  const M = { open: true, text: '', draft: null, dict: null, skip: [], list: [], paused: false, live: false, busy: false, msg: null };
-  try { Object.assign(M, JSON.parse(localStorage.getItem(KEY)) || {}, { list: [], live: false, busy: false, msg: null }); } catch (_) {}
-  const save = () => { try { localStorage.setItem(KEY, JSON.stringify({ open: M.open, text: M.text, draft: M.draft, dict: M.dict, skip: M.skip })); } catch (_) {} };
+  const M = { open: true, text: '', draft: null, dict: null, skip: [], list: [], paused: false, live: false, busy: false, msg: null, sid: null, legacy: false, ready: false, tick: null, reqSeq: 0, _saved: null };
+  try {
+    const raw = JSON.parse(localStorage.getItem(KEY));
+    if (raw && typeof raw === 'object') {
+      if (typeof raw.open === 'boolean') M.open = raw.open;
+      M._saved = raw;
+    }
+  } catch (_) {}
+  const save = () => {
+    if (!M.ready) return;
+    try {
+      if (M.legacy) {
+        localStorage.setItem(KEY, JSON.stringify({ open: M.open }));
+        return;
+      }
+      if (!M.sid) return;
+      const payload = { sid: M.sid, open: M.open, text: M.text, draft: M.draft, dict: M.dict, skip: M.skip };
+      localStorage.setItem(KEY, JSON.stringify(payload));
+    } catch (_) {}
+  };
   const pick = k => (M.dict && Array.isArray(M.dict[k]) && M.dict[k].length ? M.dict[k] : DEF[k]);
   const say = (k, s) => { M.msg = { k, s }; };
   const bad = s => { say('e', s); drawForm(); };
   const root = h('section', { class: 'dd' }), head = h('div', { class: 'dd-h' }), form = h('div'), recs = h('div'), body = h('div', { class: 'dd-b' }, form, recs);
   root.append(head, body);
   const post = async (path, body) => {
-    const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }), j = await r.json().catch(() => ({}));
-    if (!r.ok || j.ok === false) throw Object.assign(new Error(String(j.error || j.reason || j.message || `请求失败（HTTP ${r.status}）`)), { status: r.status });
+    const gen = M.reqSeq;
+    const snapSid = M.sid, snapLegacy = M.legacy, snapTick = M.tick, snapId = M.draft && M.draft.id, snapRaw = M.draft && M.draft.raw_text;
+    const checkStale = () => {
+      const stale = gen !== M.reqSeq
+        || M.sid !== snapSid
+        || M.legacy !== snapLegacy
+        || (typeof snapTick === 'number' && typeof M.tick === 'number' && M.tick < snapTick)
+        || (snapId != null && M.draft && String(M.draft.id) === String(snapId) && M.draft.raw_text !== snapRaw);
+      if (stale) throw Object.assign(new Error('stale'), { stale: true });
+    };
+    const mConfirm = M.legacy && typeof path === 'string' && path.match(/^\/api\/decrees\/([^/]+)\/confirm$/);
+    if (mConfirm) {
+      const targetId = decodeURIComponent(mConfirm[1]);
+      const sr = await fetch('/api/state');
+      const st = await sr.json().catch(() => ({}));
+      const arr = Array.isArray(st && st.decrees) ? st.decrees : [];
+      const cur = arr.find(d => String(d.id) === String(targetId));
+      if (!cur || cur.status !== 'draft' || cur.raw_text !== snapRaw) {
+        throw Object.assign(new Error('草案状态或原文已变化，请重新核对后再签发。'), { status: 409 });
+      }
+      checkStale();
+    }
+    const payload = (!M.legacy && M.sid && body && typeof body === 'object' && !Object.prototype.hasOwnProperty.call(body, 'session_id'))
+      ? { ...body, session_id: M.sid }
+      : body;
+    const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const j = await r.json().catch(() => ({}));
+    checkStale();
+    if (!r.ok || j.ok === false) {
+      throw Object.assign(new Error(String(j.error || j.reason || j.message || `请求失败（HTTP ${r.status}）`)), { status: r.status || (j.status === 409 ? 409 : undefined) });
+    }
     return j;
   };
   const call = async fn => {
     if (M.busy) return;
+    const token = ++M.reqSeq;
+    const snap = {
+      sid: M.sid,
+      legacy: M.legacy,
+      tick: M.tick,
+      draftId: M.draft && M.draft.id,
+      draftRaw: M.draft && M.draft.raw_text,
+    };
+    const stillMine = () =>
+      token === M.reqSeq
+      && M.sid === snap.sid
+      && M.legacy === snap.legacy
+      && !(typeof snap.tick === 'number' && typeof M.tick === 'number' && M.tick < snap.tick)
+      && !(snap.draftId != null && M.draft && String(M.draft.id) === String(snap.draftId) && M.draft.raw_text !== snap.draftRaw);
+
     M.busy = true; M.msg = null; drawForm();
-    try { await fn(); } catch (e) { if (e.status === 404) M.draft = null; say('e', e.status === 404 ? '草案已不存在（可能已重新开局），请重新拟办。' : e.message); }
-    M.busy = false; save(); draw(true);
-    window.dispatchEvent(new CustomEvent('game-refresh'));
+    try {
+      await fn();
+      if (!stillMine()) return;
+      M.busy = false; save(); draw(true);
+      window.dispatchEvent(new CustomEvent('game-refresh'));
+    } catch (e) {
+      if (!stillMine() || (e && e.stale)) {
+        if (token === M.reqSeq && M.busy) {
+          M.busy = false;
+          draw(true);
+        }
+        return;
+      }
+      if (e && e.status === 404) M.draft = null;
+      say('e', (e && e.status === 404) ? '草案已不存在（可能已重新开局），请重新拟办。' : (e && e.message) || '请求失败');
+      M.busy = false; save(); draw(true);
+      window.dispatchEvent(new CustomEvent('game-refresh'));
+    }
   };
   const create = () => {
     const text = M.text.trim();
@@ -121,20 +197,129 @@
     const a = document.activeElement, typing = form.contains(a) && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && a.type === 'number'));
     if (force) for (const k in sigs) delete sigs[k];
     root.classList.toggle('dd-c', !M.open); body.hidden = !M.open;
-    part('h', [M.open, M.draft && M.draft.id, M.list.map(d => d.status)], drawHead);
-    if (force || !typing) part('f', [M.draft && M.draft.id, M.draft && M.paused, M.draft && ['goal_types', 'hard_constraint_types', 'action_types'].map(pick)], drawForm);
-    part('r', M.list.map(d => [d.id, d.status, d.version, d.raw_text]), drawRecs);
+    if (!M.ready) {
+      part('h', [M.open, 'loading'], () => head.replaceChildren(
+        h('h3', { class: 'dd-t' }, '政令拟办'),
+        h('span', { class: 'dd-n' }, '同步中'),
+        h('button', { class: 'dd-tg', type: 'button', onclick: () => { M.open = !M.open; draw(); } }, M.open ? '收起' : '展开')
+      ));
+      part('f', ['loading'], () => form.replaceChildren(h('p', { class: 'dd-n' }, '正在同步对局状态，请稍候…')));
+      part('r', ['loading'], () => recs.replaceChildren(h('div', { class: 'dd-l' }, '政令记录'), h('p', { class: 'dd-n' }, '正在加载政令记录…')));
+      return;
+    }
+    part('h', [M.open, M.sid, M.draft && M.draft.id, M.list.map(d => d.status)], drawHead);
+    const fSig = [M.sid, M.legacy, M.draft && M.draft.id, M.draft && M.draft.raw_text, M.paused, M.busy, M.msg && M.msg.k, M.msg && M.msg.s, ['goal_types', 'hard_constraint_types', 'action_types'].map(pick)];
+    if (force || !typing) part('f', fSig, drawForm);
+    part('r', [M.sid, M.list.map(d => [d.id, d.status, d.version, d.raw_text])], drawRecs);
   };
   const onState = ev => {
-    const s = ev.detail; if (!s) return;
-    M.list = Array.isArray(s.decrees) ? s.decrees : []; M.paused = !!(s.snapshot && s.snapshot.paused); M.dict = s.registered_dictionary || M.dict;
-    const ds = M.list.filter(d => d.status === 'draft'), cur = M.draft && M.list.find(d => String(d.id) === String(M.draft.id));
-    M.skip = M.skip.filter(id => ds.some(d => String(d.id) === id));
-    if (cur ? cur.status !== 'draft' : M.draft && (M.draft.seen || !M.live)) M.draft = null; // 已在别处确认、已重开局，或刷新后服务端已无此稿
-    else if (cur) M.draft.seen = true;
+    const s = ev && ev.detail;
+    if (!s || typeof s !== 'object') return;
+    if (!s.snapshot || !Number.isInteger(s.snapshot.tick) || !Array.isArray(s.decrees)) return;
+
+    const hasSid = Object.prototype.hasOwnProperty.call(s, 'session_id') && s.session_id != null && String(s.session_id) !== '';
+    const nextSid = hasSid ? String(s.session_id) : null;
+    const decrees = s.decrees;
+    const nextTick = s.snapshot.tick;
+    let forceDraw = false;
+
+    const switched = (hasSid && M.sid != null && M.sid !== nextSid)
+      || (!hasSid && M.sid != null)
+      || (hasSid && M.ready && M.legacy)
+      || (typeof M.tick === 'number' && nextTick < M.tick);
+
+    if (switched) {
+      M.draft = null;
+      M.skip = [];
+      M.text = '';
+      M.dict = null;
+      M.msg = null;
+      M.busy = false;
+      M.reqSeq++;
+      forceDraw = true;
+    }
+    M.tick = nextTick;
+
+    if (hasSid) {
+      const saved = M._saved;
+      M._saved = null;
+      if ((!M.ready || M.legacy) && saved && typeof saved === 'object') {
+        const sameSavedSid = saved.sid != null && String(saved.sid) === nextSid;
+        const isLegacySaved = !saved.sid;
+        const sd = saved.draft && typeof saved.draft === 'object' ? saved.draft : null;
+
+        if (sameSavedSid) {
+          if (typeof saved.text === 'string' && !M.text) M.text = saved.text;
+          M.skip = Array.isArray(saved.skip) ? saved.skip.map(String) : [];
+        } else {
+          M.skip = [];
+        }
+
+        if ((sameSavedSid || isLegacySaved) && sd && sd.id != null) {
+          const hit = decrees.find(d => d.status === 'draft' && String(d.id) === String(sd.id) && d.raw_text === sd.raw_text);
+          if (hit) {
+            M.draft = {
+              id: hit.id,
+              raw_text: hit.raw_text,
+              goals: Array.isArray(sd.goals) ? sd.goals : [],
+              cons: (sd.cons && typeof sd.cons === 'object') ? sd.cons : {},
+              days: sd.days || 90,
+              seen: true,
+            };
+          }
+        } else if (!sameSavedSid) {
+          M.draft = null;
+        }
+      }
+      M.sid = nextSid;
+      M.legacy = false;
+      M.ready = true;
+    } else {
+      M.sid = null;
+      M._saved = null;
+      M.legacy = true;
+      M.ready = true;
+    }
+
+    M.list = decrees;
+    M.paused = !!s.snapshot.paused;
+    if (s.registered_dictionary && typeof s.registered_dictionary === 'object') {
+      M.dict = s.registered_dictionary;
+    }
+
+    const ds = M.list.filter(d => d.status === 'draft');
+    M.skip = M.skip.filter(id => ds.some(d => String(d.id) === String(id)));
+
+    if (M.draft) {
+      const cur = M.list.find(d => String(d.id) === String(M.draft.id));
+      if (cur) {
+        if (cur.raw_text !== M.draft.raw_text) {
+          M.busy = false;
+          M.reqSeq++;
+          M.draft = null;
+          forceDraw = true;
+        } else if (cur.status === 'draft') {
+          M.draft.raw_text = cur.raw_text;
+          M.draft.seen = true;
+        } else {
+          M.draft = null;
+          forceDraw = true;
+        }
+      } else if (M.draft.seen || !M.live) {
+        M.draft = null;
+        forceDraw = true;
+      }
+    }
+
     const next = M.draft ? null : ds.filter(d => !M.skip.includes(String(d.id))).pop();
-    if (next) M.draft = { id: next.id, raw_text: next.raw_text, goals: [], cons: {}, days: 90, seen: true };
-    M.live = true; save(); draw();
+    if (next) {
+      M.draft = { id: next.id, raw_text: next.raw_text, goals: [], cons: {}, days: 90, seen: true };
+      forceDraw = true;
+    }
+
+    M.live = true;
+    save();
+    draw(forceDraw);
   };
   const start = () => {
     const dock = document.getElementById('decreeDock'); if (!dock) return;
