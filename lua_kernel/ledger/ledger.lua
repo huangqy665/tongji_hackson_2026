@@ -3,6 +3,13 @@
 -- 幂等性去重 (request_id) + 统一账本 (ActionLedgerEntry 含 parent_event_id) + 暂停期优先级队列
 
 local M = {}
+local resources = { money = true, survival_goods = true, production_goods = true }
+local function finite(x) return type(x) == "number" and x == x and math.abs(x) < math.huge end
+local function units(x) return finite(x) and math.abs(x * 100 - math.floor(x * 100 + 0.5)) < 1e-6 end
+local function valid_account(world, id, resource)
+  local a = world.accounts[id]
+  return resources[resource] and a and units(a[resource]) and a[resource] >= 0
+end
 
 local function round2(x)
   return math.floor(x * 100 + 0.5) / 100
@@ -64,6 +71,12 @@ end
 
 -- 阶段一：创建跨时间步预留单（LOCKED）
 function M.create_reservation(world, opts)
+  if not valid_account(world, opts.account_id, opts.resource) or not units(opts.amount) then
+    return nil, "invalid_reservation"
+  end
+  for _, old in ipairs(world.ledger.reservations) do
+    if opts.request_id and old.request_id == opts.request_id and old.target_id == opts.target_id and old.purpose == (opts.purpose or "budget_lock") then return nil, "duplicate_reservation_request" end
+  end
   local avail = M.get_available_balance(world, opts.account_id, opts.resource)
   if opts.amount < 0 then
     return nil, "negative_reservation_amount"
@@ -130,6 +143,7 @@ function M.commit_atomic(world, spec)
   -- 1. 幂等性校验：相同 request_id 直接返回原账本结果，绝不重复扣款
   if spec.request_id and store.by_request_id[spec.request_id] then
     local existing = store.by_request_id[spec.request_id]
+    if existing.actor ~= spec.actor then return {ok=false, reason="request_id_conflict"} end
     M.record_execution_result(world, spec.actor, {
       request_id = spec.request_id,
       action_id = existing.id,
@@ -147,58 +161,45 @@ function M.commit_atomic(world, spec)
   local transfers = spec.transfers or {}
   local mints_burns = spec.mints_burns or {}
 
-  -- 2. 预校验所有转出与扣减是否充足（原子性：要么全成，要么全回滚）
-  local pending_debit = {}
-  local function add_debit(acc_id, res, amt)
-    if not pending_debit[acc_id] then pending_debit[acc_id] = {} end
-    pending_debit[acc_id][res] = (pending_debit[acc_id][res] or 0) + amt
+  -- Validate gross debits, aggregate reservation use and final balances before any mutation.
+  local debit, credit, reserved = {}, {}, {}
+  local function add(t, id, r, n)
+    t[id] = t[id] or {}; t[id][r] = (t[id][r] or 0) + n
   end
-
   for _, tr in ipairs(transfers) do
-    if not world.accounts[tr.from] or not world.accounts[tr.to] then
-      return { ok = false, reason = "unknown_account_in_transfer:" .. tostring(tr.from) .. "->" .. tostring(tr.to) }
-    end
-    if tr.amount < 0 then
-      return { ok = false, reason = "negative_transfer_amount" }
-    end
+    if not valid_account(world, tr.from, tr.resource) or not valid_account(world, tr.to, tr.resource)
+      or not units(tr.amount) or tr.amount < 0 then return {ok=false, reason="invalid_transfer"} end
+    add(debit, tr.from, tr.resource, tr.amount)
+    add(credit, tr.to, tr.resource, tr.amount)
     local rid = tr.partial_reservation_id or tr.reservation_id
     if rid then
-      local res = store.res_by_id[rid]
-      if not res or res.status ~= "LOCKED" or res.account_id ~= tr.from or res.resource ~= tr.resource or (res.remaining_amount + 1e-6) < tr.amount then
-        return { ok = false, reason = "invalid_reservation:" .. tostring(rid) }
+      local r = store.res_by_id[rid]
+      reserved[rid] = (reserved[rid] or 0) + tr.amount
+      if not r or r.status ~= "LOCKED" or r.account_id ~= tr.from or r.resource ~= tr.resource
+        or reserved[rid] > r.remaining_amount + 1e-6
+        or (tr.reservation_id and tr.amount ~= r.remaining_amount) then
+        return {ok=false, reason="invalid_reservation:" .. tostring(rid)}
       end
-      add_debit(tr.to, tr.resource, -tr.amount)
-      if (world.accounts[tr.from][tr.resource] + 1e-6) < tr.amount then
-        return { ok = false, reason = "insufficient_raw_balance_for_reservation:" .. tostring(rid) }
-      end
-    else
-      add_debit(tr.from, tr.resource, tr.amount)
     end
   end
-
   for _, mb in ipairs(mints_burns) do
-    if not world.accounts[mb.account] then
-      return { ok = false, reason = "unknown_account_in_delta:" .. tostring(mb.account) }
+    if not valid_account(world, mb.account, mb.resource) or not units(mb.delta)
+      or type(mb.reason) ~= "string" or mb.reason == ""
+      or (mb.resource == "money" and mb.delta > 0 and mb.reason ~= "authorized_currency_issuance") then
+      return {ok=false, reason="invalid_resource_delta"}
     end
-    if mb.delta < 0 then
-      add_debit(mb.account, mb.resource, -mb.delta)
-    end
+    if mb.delta < 0 then add(debit, mb.account, mb.resource, -mb.delta) end
   end
-
-  for _, acc_id in ipairs(world.account_order) do
-    local deb = pending_debit[acc_id]
-    if deb then
-      for _, rname in ipairs({ "money", "survival_goods", "production_goods" }) do
-        local need = deb[rname] or 0
-        if need > 0 then
-          local avail = M.get_available_balance(world, acc_id, rname)
-          if avail + 1e-6 < need then
-            return {
-              ok = false,
-              reason = string.format("insufficient_balance:%s.%s(need=%.2f,avail=%.2f)", acc_id, rname, need, avail)
-            }
-          end
-        end
+  for id, rs in pairs(debit) do
+    for r, amount in pairs(rs) do
+      local released = 0
+      for rid, n in pairs(reserved) do
+        local reservation = store.res_by_id[rid]
+        if reservation.account_id == id and reservation.resource == r then released = released + n end
+      end
+      -- Same-transaction incoming transfers can fund expenditure; production cannot fund itself.
+      if amount > M.get_available_balance(world, id, r) + released + ((credit[id] or {})[r] or 0) + 1e-6 then
+        return {ok=false, reason="insufficient_balance:" .. id .. "." .. r}
       end
     end
   end
@@ -303,7 +304,7 @@ function M.verify_accounting(world)
     local cur = 0
     for _, acc_id in ipairs(world.account_order) do
       local v = world.accounts[acc_id][rname] or 0
-      if v < -1e-6 then all_nonneg = false end
+      if not finite(v) or v < -1e-6 then all_nonneg = false end
       cur = cur + v
     end
     local init = world.accounting_totals.initial[rname] or 0

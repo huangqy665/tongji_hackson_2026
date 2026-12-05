@@ -145,7 +145,16 @@ function M.new_world(seed)
   world.accounts["class_workers"] = { money = 30, survival_goods = 65, production_goods = 0 }
   world.accounts["class_farmers"] = { money = 25, survival_goods = 80, production_goods = 0 }
 
+  -- Inventories are account mirrors, not additional national resources.
+  local household_accounts = { "class_workers", "class_farmers", "admin_commercial_pool" }
+  for i, rid in ipairs(world.region_order) do
+    local owner = world.facilities[world.facility_order[i]].owner_id
+    world.regions[rid].inventory.survival_goods = world.accounts[household_accounts[i]].survival_goods
+    world.regions[rid].inventory.production_goods = world.accounts[owner].production_goods
+  end
+
   -- 记录初始会计总量基线
+  require('world.credit').initialize(world)
   for _, acc_id in ipairs(world.account_order) do
     local acc = world.accounts[acc_id]
     world.accounting_totals.initial.money = world.accounting_totals.initial.money + acc.money
@@ -160,31 +169,48 @@ M.format_date = format_date
 
 -- 计算单个主体的实时运行状态（供前端 C 区分执行中/正在决策/等待审批/待执行/空闲）
 local function compute_agent_state(world, ag)
-  if not ag.active then
-    return "IDLE"
-  end
-  -- 检查是否在暂停 AI 队列中待执行
-  for _, item in ipairs(world.ledger.ai_queue) do
-    if item.agent_id == ag.id then
-      return "PENDING_EXECUTION"
+  -- Queue schemas are explicit; registration/activation alone is not work.
+  for _, queue in ipairs({world.ledger.player_queue, world.ledger.ai_queue}) do
+    for _, item in ipairs(queue) do
+      local actor
+      if item.type == "apply" then actor = item.agent_id
+      elseif item.type == "counter" or item.type == "credit" then actor = item.actor_id
+      elseif item.type == "arbitrate" then actor = item.arbiter_id or "player_leader"
+      elseif item.type == "confirm_decree" or item.type == "submit_decree" then actor = "player_leader" end
+      if actor == ag.id then return "PENDING_EXECUTION" end
     end
   end
-  -- 检查是否有发出的提案正在等待审批/裁决
+  local awaiting_response = false
   for _, p in ipairs(world.contracts.proposals) do
-    if p.sender == ag.id and (p.status == "PENDING" or p.status == "COUNTERED" or p.status == "ESCALATED_CENTRAL") then
+    local pending = p.status == "PENDING" or p.status == "COUNTERED"
+    if p.sender == ag.id and (pending or p.status == "ESCALATED_CENTRAL") then
       return "WAITING_APPROVAL"
     end
-    if p.receiver == ag.id and (p.status == "PENDING" or p.status == "COUNTERED") then
-      return "DECIDING"
+    if p.receiver == ag.id and pending then awaiting_response = true end
+  end
+  for _, p in pairs((world.credit or {}).proposals or {}) do
+    if p.borrower == ag.id and p.status == "PENDING" then return "WAITING_APPROVAL" end
+  end
+  if awaiting_response then return "DECIDING" end
+  for _, actor in pairs(world.decisions_in_flight or {}) do
+    if actor == ag.id then return "DECIDING" end
+  end
+  if not world.paused then
+    for _, plan in ipairs(ag.active_plans or {}) do
+      if plan.status == "ACTIVE" then return "EXECUTING" end
+    end
+    -- Only a committed production receipt from this day demonstrates production.
+    for i = #world.ledger.entries, 1, -1 do
+      local entry = world.ledger.entries[i]
+      if entry.tick < world.tick then break end
+      if entry.actor == ag.id and entry.status == "COMMITTED" and entry.authority_ref == "facility_operation" then
+        for _, change in ipairs(entry.mints_burns or {}) do
+          if change.reason == "facility_output" and change.delta > 0 then return "EXECUTING" end
+        end
+      end
     end
   end
-  -- 检查是否有正在执行的多日专项计划
-  for _, plan in ipairs(ag.active_plans or {}) do
-    if plan.status == "ACTIVE" then
-      return "EXECUTING"
-    end
-  end
-  return "EXECUTING"
+  return "IDLE"
 end
 
 -- 判定某条已提交账本记录是否对该主体可见（红线 2：仅 COMMITTED，绝不含 LOCKED）
@@ -204,7 +230,8 @@ end
 
 -- 严格权限视野过滤生成器（红线 2）
 function M.build_agent_view(world, agent_id, history_limit)
-  history_limit = math.max(0, tonumber(history_limit) or 50)
+  local Reports = require('world.reports')
+  history_limit = Reports.limit(history_limit)
   local agent = world.agents[agent_id]
   if not agent then
     return { error = "unknown_agent:" .. tostring(agent_id) }
@@ -233,6 +260,7 @@ function M.build_agent_view(world, agent_id, history_limit)
         name = r.name,
         population = r.population,
         satisfaction = r.satisfaction,
+        economy = Reports.copy(r.economy),
         food_shortage = r.food_shortage,
         inventory = {
           survival_goods = r.inventory.survival_goods,
@@ -253,45 +281,26 @@ function M.build_agent_view(world, agent_id, history_limit)
   end
 
   -- 2. confirmed_deltas（仅已 COMMITTED 且对该主体可见的账本变更，绝不泄露 LOCKED 预留）
-  local confirmed_deltas, recent, total = {}, {}, 0
-  for index = #world.ledger.entries, 1, -1 do
-    local entry = world.ledger.entries[index]
-    if is_entry_visible(entry, agent_id, profile) then
-      total = total + 1
-      if total <= history_limit then recent[#recent + 1] = entry end
+  local confirmed_deltas, total = Reports.recent(world, agent_id, history_limit)
+  local execution_results = Reports.tail(world.ledger.execution_logs[agent_id] or {}, history_limit)
+  local decrees = {}
+  for _, d in ipairs(Decree.get_active_decrees(world)) do
+    if Reports.decree_visible(world, world.decrees.by_id[d.id], agent_id) then
+      d.scope = Reports.copy(world.decrees.by_id[d.id].scope)
+      decrees[#decrees+1] = Reports.copy(d)
     end
   end
-  for index = #recent, 1, -1 do
-    local entry = recent[index]
-    confirmed_deltas[#confirmed_deltas + 1] = {
-      ledger_id = entry.id,
-      parent_event_id = entry.parent_event_id,
-      tick = entry.tick,
-      date = entry.date,
-      actor = entry.actor,
-      type = entry.type,
-      status = entry.status,
-      resource_delta = entry.resource_delta,
-      plan_id = entry.plan_id,
-      proposal_id = entry.proposal_id,
-      reservation_id = entry.reservation_id,
-      approval_ledger_id = entry.approval_ledger_id,
-      decree_id = entry.decree_id,
-      decree_version = entry.decree_version,
-      summary = entry.summary
-    }
+  local context = {}
+  for _, key in ipairs({'identity','type','organization','offices','responsibilities','objectives','authority','jurisdiction','personality'}) do
+    context[key] = Reports.copy(agent[key])
   end
-
-  -- 3. execution_results（仅该主体自身的执行反馈）
-  local own_logs = world.ledger.execution_logs[agent_id] or {}
-  local execution_results = {}
-  for _, rec in ipairs(own_logs) do
-    execution_results[#execution_results + 1] = rec
-  end
+  context.memory = Reports.tail(agent.memory or {}, history_limit)
+  context.inbox = Reports.tail(agent.inbox or {}, history_limit)
 
   return {
     agent_id = agent.id,
     agent_name = agent.name,
+    context = context,
     clearance = profile.macro_clearance,
     tick = world.tick,
     date = world.date,
@@ -299,8 +308,8 @@ function M.build_agent_view(world, agent_id, history_limit)
       accounts = visible_accounts,
       regions = visible_regions,
       macro = visible_macro,
-      active_decrees = Decree.get_active_decrees(world),
-      active_plans = agent.active_plans
+      active_decrees = Reports.tail(decrees, history_limit),
+      active_plans = Reports.tail(agent.active_plans or {}, history_limit)
     },
     confirmed_deltas = confirmed_deltas,
     total_confirmed_deltas = total,

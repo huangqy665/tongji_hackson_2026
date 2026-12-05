@@ -62,7 +62,7 @@ local AGENT_CONFIGS = {
   {
     id = "central_finance_comm", name = "中央财经委员会", system_group = "central_political", active = true,
     clearance_level = "central", jurisdiction_regions = { "industrial", "agricultural", "admin_commercial" },
-    permissions = { "admin_execution", "info_report", "contract_org" },
+    permissions = { "admin_execution", "info_report", "contract_org", "central_arbitration" },
     action_tree = { archetype = "central_coordinator", role = "macro_review" },
     wakeup_conditions = { { metric = "new_decree", op = "==", value = true }, { metric = "food_shortage", op = ">", value = 5 } },
     responsibilities = { "统筹重大经济方针", "协调经济目标与财政约束" }
@@ -174,6 +174,15 @@ local AGENT_CONFIGS = {
 -- 将 29 个主体及其 Person / Office / Organization / AuthorityEdge 注册到世界状态中
 function M.register_all(world)
   for idx, cfg in ipairs(AGENT_CONFIGS) do
+    -- Every registered role may report its own lawful observations on demand.
+    local has_report = false
+    for _, permission in ipairs(cfg.permissions or {}) do
+      if permission == "info_report" then has_report = true end
+    end
+    if not has_report then cfg.permissions[#cfg.permissions + 1] = "info_report" end
+    local duty = require("agents.actions").duties[cfg.id]
+    cfg.responsibilities = cfg.responsibilities or { duty[1] }
+    cfg.objectives = cfg.objectives or { duty[1] }
     local person_id = "person_" .. cfg.id
     local org_id = "org_" .. cfg.id
     local office_id = "office_" .. cfg.id
@@ -220,7 +229,7 @@ function M.register_all(world)
     { id = "edge_01", from_id = "central_general_office", to_id = "ministry_finance", relation_type = "political_leadership", scope = { "admin_execution", "info_report" } },
     { id = "edge_02", from_id = "central_general_office", to_id = "ministry_industry", relation_type = "political_leadership", scope = { "admin_execution", "info_report" } },
     { id = "edge_03", from_id = "central_general_office", to_id = "ministry_agriculture", relation_type = "political_leadership", scope = { "admin_execution", "info_report" } },
-    { id = "edge_04", from_id = "central_finance_comm", to_id = "ministry_finance", relation_type = "approval", scope = { "admin_execution", "budget_allocation", "info_report" } },
+    { id = "edge_04", from_id = "central_finance_comm", to_id = "ministry_finance", relation_type = "approval", scope = { "admin_execution", "budget_allocation", "info_report", "central_arbitration" } },
     { id = "edge_05", from_id = "ministry_finance", to_id = "ministry_industry", relation_type = "funding", scope = { "budget_allocation", "resource_transfer" } },
     { id = "edge_06", from_id = "ministry_finance", to_id = "ministry_agriculture", relation_type = "funding", scope = { "budget_allocation", "resource_transfer" } },
     { id = "edge_07", from_id = "ministry_finance", to_id = "local_industrial", relation_type = "funding", scope = { "budget_allocation", "resource_transfer" } },
@@ -228,8 +237,13 @@ function M.register_all(world)
     { id = "edge_09", from_id = "ministry_industry", to_id = "ministry_finance", relation_type = "reporting", scope = { "contract_org", "info_report" } },
     { id = "edge_10", from_id = "ministry_agriculture", to_id = "ministry_finance", relation_type = "reporting", scope = { "contract_org", "info_report" } },
     { id = "edge_11", from_id = "ministry_agriculture", to_id = "class_farmers", relation_type = "funding", scope = { "produce_invest", "resource_transfer" } },
-    { id = "edge_12", from_id = "local_industrial", to_id = "soe_enterprise", relation_type = "administrative", scope = { "produce_invest", "resource_transfer" } }
+    { id = "edge_12", from_id = "local_industrial", to_id = "soe_enterprise", relation_type = "administrative", scope = { "produce_invest", "resource_transfer" } },
+    { id = "edge_local_ind_report", from_id = "local_industrial", to_id = "ministry_finance", relation_type = "reporting", scope = { "info_report" } },
+    { id = "edge_local_agri_report", from_id = "local_agricultural", to_id = "ministry_finance", relation_type = "reporting", scope = { "info_report" } },
+    { id = "edge_local_com_report", from_id = "local_commercial", to_id = "ministry_finance", relation_type = "reporting", scope = { "info_report" } }
   }
+  edges[#edges + 1] = { id = "capital_subscription", from_id = "class_capitalists",
+    to_id = "private_enterprise", relation_type = "contract", scope = { "resource_transfer" } }
   for _, e in ipairs(edges) do
     Authority.add_edge(world.authority, e)
   end
