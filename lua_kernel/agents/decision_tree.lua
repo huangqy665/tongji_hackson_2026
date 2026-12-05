@@ -168,22 +168,24 @@ local function build_generic_candidates(world, agent)
   local arch = agent.action_tree.archetype
   if arch == "enterprise_operator" then
     local avail = Ledger.get_available_balance(world, agent.id, "money")
-    return {
-      {
+    local list = {}
+    if avail >= 0.01 then
+      list[#list + 1] = {
         candidate_id = "cand_expand_output_" .. agent.id,
         action_type = "produce_invest",
         label = "按当前资金与原料全力扩产",
         params = { facility_id = agent.action_tree.facility_id, invest_money = math.min(20, avail), mode = "expand" },
         hard_check_ok = true
-      },
-      {
-        candidate_id = "cand_maintain_" .. agent.id,
-        action_type = "produce_invest",
-        label = "维持基准运转率",
-        params = { facility_id = agent.action_tree.facility_id, invest_money = 0, mode = "maintain" },
-        hard_check_ok = true
       }
+    end
+    list[#list + 1] = {
+      candidate_id = "cand_maintain_" .. agent.id,
+      action_type = "produce_invest",
+      label = "维持基准运转率",
+      params = { facility_id = agent.action_tree.facility_id, invest_money = 0, mode = "maintain" },
+      hard_check_ok = true
     }
+    return list
   elseif arch == "social_class_responder" then
     return {
       {
@@ -508,10 +510,21 @@ function M.execute_candidate(world, request_id, agent_id, candidate_id, version_
     if not ok_perm then return { ok = false, reason = ref_or_err } end
 
     local facility, investment
-    if cand.action_type == "produce_invest" and cand.params.mode == "expand" and cand.params.invest_money > 0 then
+    if cand.action_type == "produce_invest" and cand.params.mode == "expand" then
+      local want_invest = cand.params.invest_money or 0
+      local cur_avail = Ledger.get_available_balance(world, agent_id, "money")
+      if want_invest <= 0 or cur_avail + 1e-6 < want_invest then
+        Ledger.record_execution_result(world, agent_id, {
+          request_id = request_id,
+          status = "REJECTED",
+          reason = "insufficient_funds_for_expansion",
+          summary = "企业可用资金不足，无法执行扩产投资"
+        })
+        return { ok = false, reason = "insufficient_funds_for_expansion" }
+      end
       facility = world.facilities[cand.params.facility_id]
       if not facility or facility.owner_id ~= agent_id then return { ok = false, reason = "invalid_investment_facility" } end
-      investment = cand.params.invest_money
+      investment = want_invest
     end
     local report, summary
     if agent.action_tree.archetype == "local_governor" and cand.action_type == "info_report" then
@@ -564,6 +577,22 @@ function M.counter_proposal(world, request_id, actor_id, proposal_id, new_amount
   if not prop then return { ok = false, reason = "unknown_proposal:" .. tostring(proposal_id) } end
   if actor_id ~= prop.sender and actor_id ~= prop.receiver then
     return { ok = false, reason = "actor_not_party_to_proposal:" .. tostring(actor_id) }
+  end
+  local ok_hc, hc_reason = Authority.check_hard_constraints(world, {
+    action_type = "contract_org",
+    actor_id = actor_id,
+    target_id = (actor_id == prop.sender) and prop.receiver or prop.sender,
+    receiver = prop.receiver,
+    amount = new_amount
+  })
+  if not ok_hc then
+    Ledger.record_execution_result(world, actor_id, {
+      request_id = request_id,
+      status = "REJECTED",
+      reason = hc_reason,
+      summary = "提案还价违反政令硬约束：" .. hc_reason
+    })
+    return { ok = false, reason = hc_reason }
   end
 
   local res_c = Contracts.apply_counter(world, proposal_id, actor_id, new_amount)

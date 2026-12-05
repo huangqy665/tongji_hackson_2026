@@ -24,6 +24,8 @@ local function advance_active_plans(world, tick_events)
         local tranche = round2(plan.budget_remaining / plan.remaining_ticks)
         if plan.remaining_ticks == 1 then
           tranche = round2(plan.budget_remaining)
+        elseif tranche <= 0 and plan.budget_remaining > 0 then
+          tranche = round2(math.min(plan.budget_remaining, 0.01))
         end
         local fac = world.facilities[plan.target_facility]
         if fac and tranche > 0 then
@@ -79,7 +81,8 @@ local function advance_active_plans(world, tick_events)
             plan.remaining_ticks = plan.remaining_ticks - 1
             local done_days = (plan.total_ticks or 30) - plan.remaining_ticks
             plan.progress_pct = round2(done_days / (plan.total_ticks or 30) * 100)
-            if plan.remaining_ticks <= 0 then
+            if plan.remaining_ticks <= 0 or plan.budget_remaining <= 1e-6 then
+              plan.remaining_ticks = 0
               plan.status = "COMPLETED"
               plan.progress_pct = 100
               tick_events[#tick_events + 1] = {
