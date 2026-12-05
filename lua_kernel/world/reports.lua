@@ -30,6 +30,9 @@ function M.decree_visible(w, d, id)
 end
 local function visible(w, e, id)
   if e.status ~= 'COMMITTED' then return false end
+  -- The stocktake is private. Signed claims and released audit evidence have
+  -- their own scoped view. A guessed ledger ID must never reveal a sealed count.
+  if (e.conditions or {}).world_event_module=='disclosure' then return id=='ministry_agriculture' end
   if id == 'player_leader' then return true end
   local p = Authority.get_visibility_profile(w, id)
   if p.macro_clearance == 'central' or e.actor == id or e.target == id then return true end
@@ -41,15 +44,11 @@ function M.entry(w, e, id)
   if not visible(w, e, id) then return nil end
   local r = {}
   for _, k in ipairs({'id','ledger_id','tick','date','actor','target','type','status','plan_id','proposal_id','reservation_id','approval_ledger_id','parent_event_id','decree_id','decree_version','authority_ref','time_cost'}) do r[k] = e[k] end
-  -- Only the new public event receipts expose these links; retain legacy privacy.
-  if e.visibility == 'public' and e.source and e.cause_event_id and e.effect_id then
-    for _, event in ipairs((w.world_events or {}).feed or {}) do
-      if event.ledger_id == e.id and event.visibility == 'public'
-        and (event.kind == 'grain_storage_loss' or event.kind == 'reserve_delivery_settled') then
-        for _, k in ipairs({'source','cause_event_id','effect_id','request_id'}) do r[k] = copy(e[k]) end
-        break
-      end
-    end
+  -- Only share links on event receipts already visible to this reader.
+  local published=w.world_events and w.world_events.receipt_index[e.id]
+  if published and e.source and e.cause_event_id and e.effect_id and (e.visibility=='public'
+      or (published.family~='grain_storage' and (id==e.actor or id==e.target))) then
+    for _,k in ipairs({'source','cause_event_id','effect_id','request_id'}) do r[k]=copy(e[k]) end
   end
   r.resource_delta = {}
   local allowed = {}

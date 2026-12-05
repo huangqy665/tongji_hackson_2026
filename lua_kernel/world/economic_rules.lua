@@ -32,7 +32,7 @@ function M.produce(w)
   for i,fid in ipairs(w.facility_order) do
     local f=w.facilities[fid]
     local reg=w.regions[f.region_id]
-    local scale=clamp(f.capacity/60,0,4)
+    local scale=clamp(f.capacity/60,0,4)*require("world.event_runtime").factor(w,fid)
     local need=math.max(0,f.input_production_goods)*scale
     local ratio=clamp(reg.labor_effort or 1,0,1)*clamp(reg.economic_labor or 1,0,1)
     if need>0 then ratio=math.min(ratio,available(w,f.owner_id,'production_goods')/need) end
@@ -76,7 +76,8 @@ function M.consume_goods(w,events)
   local shortage,sat,pop=0,0,0
   for i,rid in ipairs(w.region_order) do
     local reg=w.regions[rid]; local acc=households[i]
-    local need=r(math.max(0,reg.population)*0.003) -- 3 goods per 1000 residents/day
+    local need=r(math.max(0,reg.population)*0.003*require("world.event_runtime").demand(w,rid))
+    reg.daily_food_requirement=need
     trade(w,'food_'..acc,acc,'ministry_agriculture','survival_goods',
       math.max(0,need*3-available(w,acc,'survival_goods')),r(0.3*w.macro.price_index))
     local ate=r(math.min(need,available(w,acc,'survival_goods')))
@@ -105,11 +106,15 @@ function M.settle_welfare(w)
   for _,acc in ipairs(households) do flows[acc]={inflow=0,outflow=0,entry_count=0} end
   for index=first,last do
     local e=w.ledger.entries[index]
+    local family=(e.conditions or {}).family
+    local event_operating=e.source and e.effect_id and e.type=='resource_transfer' and
+      (family=='domestic_order' or family=='wage_arrears' or family=='regional_market_fair')
     local operating=e.type~='loan' and e.type~='loan_repayment' and not e.loan_delta and
-      ((e.type=='resource_transfer' and (e.authority_ref=='market_trade' or
+      (event_operating or (e.type=='resource_transfer' and (e.authority_ref=='market_trade' or
         e.authority_ref=='monthly_payroll' or e.authority_ref=='monthly_tax_collection')) or
        (e.type=='produce_invest' and e.authority_ref=='facility_operation'))
-    if e.status=='COMMITTED' and e.tick==w.tick and operating then
+    -- Finite responses submitted after a day closes enter the next settlement once.
+    if e.status=='COMMITTED' and (e.tick==w.tick or (event_operating and e.tick==w.tick-1)) and operating then
       local touched={}
       for _,tr in ipairs(e.transfers or {}) do
         if tr.resource=='money' and tr.from~=tr.to and tr.amount>0 then
@@ -134,7 +139,7 @@ function M.settle_welfare(w)
     flow.units='ledger_money_per_day'
     -- One day's food requirement at today's purchase price; 0.01 floor for
     -- empty regions. No wage smoothing or invented historical observations.
-    flow.denominator=math.max(0.01,r(math.max(0,reg.population)*0.003)*r(0.3*w.macro.price_index))
+    flow.denominator=math.max(0.01,(reg.daily_food_requirement or r(math.max(0,reg.population)*0.003))*r(0.3*w.macro.price_index))
     flow.normalized=clamp(flow.net/flow.denominator,-1,1)
     flow.welfare_points=10*flow.normalized
     local income=clamp(w.accounts[acc].income_ratio or 1,0,1)
@@ -168,7 +173,7 @@ function M.metrics(w)
   local pop,employment,need,stock=0,0,0,0
   for i,rid in ipairs(w.region_order) do
     local n=math.max(0,w.regions[rid].population)
-    pop=pop+n; need=need+n*0.003
+    pop=pop+n; need=need+(w.regions[rid].daily_food_requirement or n*0.003)
     employment=employment+n*w.facilities[w.facility_order[i]].utilization
     stock=stock+available(w,households[i],'survival_goods')
   end

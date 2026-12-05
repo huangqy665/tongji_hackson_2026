@@ -296,7 +296,15 @@ function M.step_tick(world)
   local shortage, avg_sat = run_consumption(world, tick_events)
 
   -- 5. 日历事件（每 30 天月报/发薪/征税，每 360 天年度预算）
+  -- Settle the harvested crop and voluntary trades before the monthly accounts
+  -- close; the arrears detector needs the actual payroll entries just written.
+  world.macro.industrial_output=round2(ind_out)
+  world.macro.agricultural_output=round2(agri_out)
+  world.macro.food_shortage=shortage
+  require('world.events').after_day(world,tick_events,'operating')
+  agri_out=world.macro.agricultural_output
   run_calendar_events(world, tick_events)
+  require('world.events').after_day(world,tick_events,'payroll')
   avg_sat = Rules.settle_welfare(world)
 
   -- 6. 宏观指标汇总（折算年化/日度实时指标）

@@ -303,6 +303,7 @@ function M.build_agent_view(world, agent_id, history_limit)
     agent_name = agent.name,
     context = context,
     clearance = profile.macro_clearance,
+    event_context = require("world.event_runtime").views(world,agent_id),
     tick = world.tick,
     date = world.date,
     visible_state = {
@@ -329,6 +330,7 @@ function M.build_snapshot(world)
       population = r.population,
       satisfaction = r.satisfaction,
       food_shortage = r.food_shortage,
+      daily_food_requirement = r.daily_food_requirement,
       inventory = {
         survival_goods = r.inventory.survival_goods,
         production_goods = r.inventory.production_goods

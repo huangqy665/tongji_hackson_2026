@@ -274,6 +274,7 @@ function M.generate_candidates(world, agent_id, build_agent_view_fn)
   end
 
   require("world.events").append_candidates(world, agent_id, candidates)
+  require("world.event_runtime").candidates(world,agent_id,candidates)
   world.candidate_batch_seq = (world.candidate_batch_seq or 0) + 1
   local batch_id = world.candidate_batch_seq
   local batch = { candidates = {}, rejected = {} }
@@ -436,6 +437,9 @@ function M.execute_candidate(world, request_id, agent_id, candidate_id, version_
     return { ok = false, reason = guard_reason }
   end
 
+  if cand.params.world_event_module then
+    return require("world.events").act(world,request_id,agent_id,cand)
+  end
   if cand.params.event_response == "deliver_now" then
     return require("world.events").respond(world, request_id, agent_id, cand.params.event_id)
   end

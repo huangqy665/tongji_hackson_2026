@@ -116,6 +116,9 @@ local function run_player_cmd(cmd)
   if type(cmd) ~= "table" or type(cmd.type) ~= "string" then
     return { ok = false, reason = "invalid_player_command" }
   end
+  if cmd.type == "request_warehouse_audit" or cmd.type == "request_batch_delivery" then
+    return require("world.events").player_command(W,cmd)
+  end
   if cmd.type == "assign_office" then
     return require('governance.public').assign(W, cmd.request_id, cmd.person_id, cmd.office_id)
   end
@@ -360,7 +363,9 @@ end
 -- Additive read interfaces; eagerly load while the host sets the kernel cwd.
 local Reports = require('world.reports')
 function Kernel.get_player_report(options)
-  return JSON.encode(Reports.player_report(W, as_table(options)))
+  local report=Reports.player_report(W, as_table(options))
+  report.casework=require("world.event_runtime").player(W)
+  return JSON.encode(report)
 end
 
 function Kernel.get_trace(query, agent_id)

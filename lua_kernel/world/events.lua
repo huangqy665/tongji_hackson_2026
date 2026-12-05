@@ -18,9 +18,51 @@ end
 function M.initialize(w)
   local seed = w.seed
   if not integer(seed, 9007199254740991) then seed = 20261205 end
-  local s = {rng=seed % 2147483646 + 1, feed={}, pending={}, serial=0}
+  local s = {rng=seed % 2147483646 + 1, feed={}, pending={}, receipt_index={}, serial=0}
   s.next_tick = 1 + draw(s,20)
   w.world_events = s
+  require("world.event_runtime").init(w)
+end
+-- Only trusted Lua producers may append; HTTP and Jev have no write path.
+function M.emit(w, row, wake_ids)
+  local s=w.world_events
+  local e=copy(row)
+  e.cursor=#s.feed+1; e.id='world_event_'..e.cursor
+  e.type=e.kind; e.date=w.date; e.tick=w.tick; e.visibility='public'
+  s.feed[e.cursor]=e; s.pending[#s.pending+1]=e
+  if e.ledger_id then s.receipt_index[e.ledger_id]=e end
+  for _,actor in ipairs(wake_ids or {}) do Actions.wake(w,actor) end
+  return e
+end
+local function emitter(w) return function(row,ids) return M.emit(w,row,ids) end end
+function M.after_day(w,events,phase)
+  if w.paused then return end
+  require('world.event_runtime').step(w,emitter(w),phase)
+  for _,e in ipairs(w.world_events.pending) do events[#events+1]=copy(e) end
+  w.world_events.pending={}
+end
+function M.act(w,r,a,c) return require('world.event_runtime').act(w,r,a,c,emitter(w)) end
+function M.player_command(w,c)
+  if w.paused then return {ok=false,reason='world_paused'} end
+  if type(c.case_id)~='string' or #c.case_id>128 or type(c.request_id)~='string' or #c.request_id<1 or #c.request_id>128
+    or c.request_id:find('%c') or c.request_id:sub(1,4)=='evt:' then return {ok=false,reason='invalid_case_request'} end
+  if c.actor_id and c.actor_id~='player_leader' then return {ok=false,reason='invalid_player_actor'} end
+  local s=w.world_events; s.player_orders=s.player_orders or {}
+  local cached=s.player_orders[c.request_id]
+  if cached then
+    if cached.cmd~=c.type or cached.case_id~=c.case_id then return {ok=false,reason='request_id_conflict'} end
+    local res=copy(cached.result);res.idempotent_hit=true;return res
+  end
+  local r=require('world.event_runtime').command(w,c,emitter(w))
+  if not r.ok then return r end
+  -- The player gets proof of the order. The underlying private batch and its
+  -- reservation are only exposed by the issuer / a completed audit.
+  local e=r.ledger_entry
+  local out={ok=true,case_id=c.case_id,request_id=c.request_id,command=c.type,ledger_id=e and e.id,
+    idempotent_hit=r.idempotent_hit or false}
+  if e then out.ledger_entry={id=e.id,tick=e.tick,type=e.type,source=copy(e.source),status=e.status} end
+  s.player_orders[c.request_id]={cmd=c.type,case_id=c.case_id,result=copy(out)}
+  return out
 end
 local function publish(w, kind, terms, receipt, reason)
   local s = w.world_events
@@ -38,11 +80,8 @@ local function publish(w, kind, terms, receipt, reason)
     e.request_id, e.cause_event_id = receipt.request_id, receipt.cause_event_id
     e.resource_delta = copy(receipt.resource_delta)
   end
-  s.feed[#s.feed+1] = e
-  s.pending[#s.pending+1] = e
-  Actions.wake(w, FROM)
-  if kind ~= 'grain_storage_loss' then Actions.wake(w, TO) end
-  return e
+  e.family='grain_storage'
+  return M.emit(w,e,kind=='grain_storage_loss' and {FROM} or {FROM,TO})
 end
 -- Shared, private authoritative executor for physical loss and fixed delivery.
 local function effect(w, terms, request, source, damage)
