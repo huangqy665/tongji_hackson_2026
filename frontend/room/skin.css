@@ -69,61 +69,6 @@
     .metrics-strip strong {color:#fff0d3;font-weight:650}
     #previewScope {position:absolute;left:221px;top:27px;width:295px;height:151px;background:#303d47;border:0;cursor:pointer;padding:0}
     #previewScope img {height:100%;width:100%;object-fit:contain;display:block}
-    dialog.sec-dialog {
-      width: min(92vw, 440px);
-      background: var(--detail-bg);
-      color: var(--detail-ink);
-      border: 1px solid var(--detail-line);
-      border-radius: 6px;
-      padding: 16px;
-      font-family: var(--civic-font-sans, var(--detail-font));
-    }
-    dialog.sec-dialog::backdrop {
-      background: rgba(0, 0, 0, 0.65);
-    }
-    .sec-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      border-bottom: 1px solid var(--detail-line);
-      padding-bottom: 8px;
-      margin-bottom: 12px;
-    }
-    .sec-head h2 {
-      margin: 0;
-      font-size: 16px;
-    }
-    .sec-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 8px;
-    }
-    .sec-action, .sec-link {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 40px;
-      padding: 8px 10px;
-      background: var(--detail-field);
-      color: var(--detail-ink);
-      border: 1px solid var(--detail-line);
-      border-radius: 4px;
-      text-decoration: none;
-      font: inherit;
-      font-size: 14px;
-      cursor: pointer;
-    }
-    .sec-action:hover, .sec-link:hover, .sec-action:focus-visible, .sec-link:focus-visible {
-      border-color: var(--detail-accent);
-      outline: 2px solid var(--detail-accent);
-      outline-offset: 1px;
-    }
-    .sec-meta {
-      margin-top: 12px;
-      font-size: 12px;
-      color: var(--detail-muted);
-      line-height: 1.5;
-    }
 
     .compact-room {overflow:auto;background:#28232b}
     .compact-room .viewport {min-height:100dvh;height:auto;align-content:center;justify-items:center;gap:0;background:#28232b}

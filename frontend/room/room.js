@@ -12,10 +12,8 @@
       const keyRow = document.getElementById("keyRow");
       const stage = document.getElementById("stage");
       const stageFrame = document.getElementById("stageFrame");
-      const secDialog = document.getElementById("secDialog");
       const timeReadout = document.getElementById("timeReadout");
       const metricsStrip = document.getElementById("metricsStrip");
-      const secMeta = document.getElementById("secMeta");
       const wall = document.getElementById('wallScreen');
       const mobileConsole = document.getElementById('mobileConsole');
       const compact = window.matchMedia('(max-width: 600px), (max-width: 950px) and (max-height: 500px)');
@@ -56,17 +54,10 @@
       });
 
       document.getElementById("leftChairBtn").addEventListener("click", () => window.GameUI?.open?.("decree"));
-      document.getElementById("rightChairBtn").addEventListener("click", () => secDialog.showModal());
-      document.getElementById("wallScreenBtn").addEventListener("click", () => secDialog.showModal());
-      document.getElementById("closeSecBtn").addEventListener("click", () => secDialog.close());
-
-      secDialog.querySelectorAll("[data-open]").forEach((el) => {
-        el.addEventListener("click", () => {
-          const kind = el.getAttribute("data-open");
-          secDialog.close();
-          window.GameUI?.open?.(kind);
-        });
-      });
+      for (const id of ["rightChairBtn", "wallScreenBtn"]) {
+        const trigger = document.getElementById(id);
+        trigger.addEventListener("click", () => window.StudioDirectory.open(trigger));
+      }
 
       function layoutStage() {
         const small = compact.matches;
@@ -121,7 +112,6 @@
           }
         });
 
-        secMeta.textContent = `待签发草案: ${vm.pendingCount ?? 0} · ${vm.statusText || "就绪"}`;
       }
 
       window.addEventListener("keydown", (e) => {

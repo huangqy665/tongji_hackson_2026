@@ -37,5 +37,6 @@ export async function openKernel(cwd) {
       close() { child.kill(); }
     };
   }
-  throw Error('找不到 Lua。请安装 Lua 5.3/5.4 或将 LUA_BIN 指向解释器。');
+  const { openBundledKernel } = await import('./bundled-lua.mjs');
+  return openBundledKernel(cwd);
 }

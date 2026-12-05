@@ -2,10 +2,13 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
+  <script>location.replace('/studio/index.html' + location.search);</script>
+  <noscript><meta http-equiv="refresh" content="0;url=/studio/index.html"></noscript>
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
   <title>国家模拟器 · 指挥室</title>
   <script defer src="/game-ui.js"></script>
   <link rel="stylesheet" href="/room/skin.css">
+  <link rel="stylesheet" href="/studio/directory.css">
 </head>
 <body>
   <div class="viewport" id="viewport">
@@ -44,24 +47,7 @@
     </section>
   </div>
 
-  <dialog class="sec-dialog" id="secDialog" aria-labelledby="secTitle">
-    <div class="sec-head">
-      <h2 id="secTitle">调阅目录</h2>
-      <button type="button" class="screen-hud-btn" id="closeSecBtn" style="font-size:13px;padding:4px 10px">关闭</button>
-    </div>
-    <div class="sec-grid">
-      <button type="button" class="sec-action" data-open="reports">财政与月报</button>
-      <button type="button" class="sec-action" data-open="org">机构关系</button>
-      <button type="button" class="sec-action" data-open="docket">政令案卷</button>
-      <button type="button" class="sec-action" data-open="events">政务动态</button>
-      <button type="button" class="sec-action" data-open="help">操作指南</button>
-      <button type="button" class="sec-action" data-open="decree">拟定政令</button>
-      <a class="sec-link" href="/atlas/">疆域图集</a>
-      <a class="sec-link" href="/studio/index.html">另一种控制室</a>
-    </div>
-    <div class="sec-meta" id="secMeta"></div>
-  </dialog>
-
+  <script defer src="/studio/directory.js"></script>
   <script defer src="/room/room.js"></script>
 </body>
 </html>

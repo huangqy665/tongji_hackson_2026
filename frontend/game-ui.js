@@ -5,7 +5,7 @@
   const emptyModel = {ready:false,busy:false,paused:false,speed:1,day:0,dateLabel:'—',regions:[],agents:[],metrics:[],pendingCount:0,lastEvent:'',statusText:'正在连接'};
   const metricKeys = ['treasury_available','industrial_output','employment_rate','treasury_balance','treasury_locked','gdp','agricultural_output','tax_rate','price_index','food_shortage','avg_satisfaction'];
   const moneyKeys = ['available_money','available_production_goods','available_survival_goods'];
-  const stateNames = {decree:'拟定政令',reports:'财政与月结档案',docket:'政令案卷',events:'政务动态',org:'机构关系',region:'地方态势',agent:'机构档案',help:'操作指南'};
+  const stateNames = {decree:'拟定政令',reports:'财政月报',docket:'政令案卷',events:'政务动态',org:'机构关系',region:'地方态势',agent:'机构档案',help:'操作手册'};
   const history = [];
   const numberFormat = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
   const number = n => typeof n === 'number' && Number.isFinite(n) ? numberFormat.format(n) : '—';
@@ -16,7 +16,8 @@
   const narrative = x => window.GameText.narrative(x);
   const dayLabel = n => '第 '+number(n)+' 日';
   const dateLabel = date => (date || '').replace(/^(\d+)-(\d+)-(\d+)$/,(_,y,m,d)=>y+'年'+Number(m)+'月'+Number(d)+'日');
-  const publishedText = e => ['decree_activated','decree_expired'].includes(e.type) ? e.summary : narrative(e.summary);
+  const digestTools = {label: key => key === 'food_shortage' ? '生活物资短缺' : zh(key,'政务记录'), narrative,
+    reportLink: month => action('reports',month,'查看本期月报')};
   const subscribers = () => { for (const fn of listeners) fn(model); };
   let raw, stateSignature='', model=emptyModel, pollRevision=0, latestRead=0, busy=false, queue=Promise.resolve(), route=null, origin=null;
   let agentView=null, agentKey='', agentRequest=0, pendingScreen=null, modulesReady=false;
@@ -35,11 +36,11 @@
     raw = payload;
     window.GameText.register(snapshot);
     const events=list(raw.events);
-    model={ready:true,busy,paused:snapshot.paused,speed:raw.speed,day:snapshot.tick,dateLabel:dateLabel(snapshot.date),
+    model={ready:true,busy,sessionId:raw.session_id,paused:snapshot.paused,speed:raw.speed,day:snapshot.tick,dateLabel:dateLabel(snapshot.date),
       regions:snapshot.regions,agents:snapshot.agents_status.map(a=>({id:a.id,name:a.name,group:zh(a.system_group),active:a.active,stateLabel:a.active?zh(a.state):'未启用'})),
       metrics:metricKeys.map(key=>({key,label:zh(key),value:valueOf(key,snapshot.macro?.[key])})),
       pendingCount:list(raw.decrees).filter(d=>d.status==='draft').length,
-      lastEvent:events.length?publishedText(events.at(-1)):'',statusText:snapshot.paused?'已暂停':'运行中'};
+      lastEvent:window.CivicDigest.highlight(events,digestTools),statusText:snapshot.paused?'已暂停':'运行中'};
     window.dispatchEvent(new CustomEvent('game-state',{detail:raw}));
     subscribers();
     if (dialog.open && route) render();
@@ -84,6 +85,16 @@
   function regionScreen(id) {
     const r=model.regions.find(x=>x.id===id);
     if (!r) return '<div class="gd-buttons">'+model.regions.map(x=>action('region',x.id,x.name)).join('')+'</div>';
+    if (location.pathname.startsWith('/atlas/')) {
+      heading.textContent=r.name+' · 属地机构';
+      return officeButtons(id);
+    }
+    if (location.pathname.startsWith('/studio/')) {
+      heading.textContent=r.name+' · 民生供应';
+      const query=new URLSearchParams({topic:'satisfaction',region:r.id,from:'regions'});
+      return kpis([['生活物资库存',number(r.inventory?.survival_goods)],['生活物资缺口',number(r.food_shortage)]])
+        +'<p><a class="gd-atlas-link" href="/atlas/?'+esc(query.toString())+'">地图</a></p>';
+    }
     heading.textContent=r.name;
     return kpis([['人口',number(r.population)],['满意度',number(r.satisfaction)],['生产物资',number(r.inventory?.production_goods)],['生活物资',number(r.inventory?.survival_goods)],['生活物资缺口',number(r.food_shortage)]])
       +'<h3>属地机构</h3>'+officeButtons(id);
@@ -93,13 +104,7 @@
   }
   function relations(links){
     if (!links.length) return note('尚未发生机构间往来。');
-    return '<ul class="gd-list">'+links.slice(-12).reverse().map(x=>'<li class="gd-relation">'+action('agent',x.from,zh(x.from,'经办方'))+' <span>→</span> '+action('agent',x.to,zh(x.to,'接收方'))+' <span>'+esc(narrative(x.label))+'</span></li>').join('')+'</ul>';
-  }
-  function orgScreen(){
-    const groups=Map.groupBy?Map.groupBy(model.agents,a=>a.group):model.agents.reduce((m,a)=>m.set(a.group,[...(m.get(a.group)||[]),a]),new Map());
-    const links=linksFor().map(l=>({...l,label:narrative(l.label),link_type:zh(l.link_type,'机构往来')}));
-    return window.GameOrgGraph.render(model.agents,links,id=>zh(id,'经办方'))+
-      '<h3>主体名册</h3><div class="gd-groups">'+[...groups].map(([group,agents])=>'<section><h3>'+esc(group)+'</h3><div class="gd-buttons">'+agents.map(a=>action('agent',a.id,a.name+' · '+a.stateLabel)).join('')+'</div></section>').join('')+'</div>';
+    return window.InstitutionLinks.renderGroups(links,{escape:esc,label:id=>zh(id,'相关方'),narrative,action});
   }
   function clearAgent(){agentKey='';agentView=null;agentRequest++;}
   function getAgent(id) {
@@ -147,16 +152,12 @@
       sub('macro','可见国家指标',kpis(Object.entries(visible.macro||{}).map(([k,v])=>[zh(k),valueOf(k,v)])))+
       sub('regions','可见地区','<div class="gd-buttons">'+Object.keys(visible.regions||{}).map(r=>action('region',r,zh(r))).join('')+'</div>')+
       sub('plans','生效政令与项目',decrees+plans||note('暂无生效政令或项目。'))+
-      sub('ledger','已记账变动（'+ledger.length+'）',ledger.length?ledger.slice().reverse().map(r=>ledgerRow(r,ledger)).join(''):note('尚无可见账目。'))+
+      sub('ledger','已记账变动（'+ledger.length+'）',ledger.length?window.CivicDigest.ledger(ledger.slice().reverse(),r=>ledgerRow(r,ledger)):note('尚无可见账目。'))+
       sub('results','最近执行反馈',logs.length?'<ul>'+logs.slice(-12).reverse().map(r=>'<li>'+esc(dayLabel(r.tick)+' · '+zh(r.status)+'　'+narrative(r.summary||r.reason))+'</li>').join('')+'</ul>':note('暂无执行反馈。'))+
       sub('links','最近机构往来',relations(linksFor(id)));
   }
   function eventsScreen(){
-    const all=list(raw.events).slice().reverse();
-    if(!all.length)return note('尚无政务动态。');
-    const perPage=20,pages=Math.ceil(all.length/perPage);
-    route.page=Math.max(0,Math.min(route.page||0,pages-1));
-    return '<ul class="gd-list">'+all.slice(route.page*perPage,(route.page+1)*perPage).map(e=>'<li><strong>'+esc(dayLabel(e.tick)+' · '+(e.type==='food_shortage'?'物资短缺':zh(e.type,'政务记录')))+'</strong><p>'+esc(publishedText(e))+'</p>'+(e.type==='monthly_report'?action('reports',e.month_index,'查看本期月报'):'')+'</li>').join('')+'</ul><div class="gd-pages"><button type="button" data-gd-page="-1" '+(route.page===0?'disabled':'')+'>上一页</button><span>'+number(route.page+1)+' / '+pages+'</span><button type="button" data-gd-page="1" '+(route.page===pages-1?'disabled':'')+'>下一页</button></div>';
+    return window.CivicDigest.events(raw.events,digestTools);
   }
   function decreeTerms(d){
     const terms=d.interpretation||d;
@@ -176,7 +177,7 @@
   }
   function helpScreen(){
     const keys=kpis([['空格','暂停或继续'],['＋ / －','提高或降低速度'],['退出键','返回上一层']]);
-    const intro=note('点选地区查看地方机构。拟定政令后核对目标和限制，再签发。暂停时签发的政令将在恢复运行后生效。每 30 个游戏日结算一次。');
+    const intro=note('下拉中央屏旁的挂绳切换远近。点地区可读当前专题，选「地图」可比较两区或查属地机构。拟令后核对目标和限制再签发。暂停时签发的政令在恢复运行后生效，每 30 个游戏日结算一次。');
     const reset=route.confirmReset
       ? note('重新开局会清除当前对局的政令、账目和日期，所有已打开的视图会一起返回开局。')+'<div class="gd-buttons"><button type="button" data-gd-reset="cancel">保留当前对局</button><button type="button" data-gd-reset="confirm">确认重新开局</button></div>'
       : '<button type="button" data-gd-reset="ask">重新开局</button>';
@@ -191,7 +192,6 @@
     if(!raw)html=note('正在连接游戏…');
     else switch(route.kind){
       case 'region':html=regionScreen(route.id);break;
-      case 'org':html=orgScreen();break;
       case 'agent':html=agentScreen(route.id,refreshView);break;
       case 'events':html=eventsScreen();break;
       case 'docket':html=docketScreen();break;
@@ -207,7 +207,18 @@
   }
   function show(kind,id,fromBack=false) {
     if(!stateNames[kind])return;
+    if(kind==='org') {
+      const source=location.pathname.split('/')[1];
+      const from=['studio','atlas','room'].includes(source)?source:'studio';
+      location.assign('/institutions/index.html?from='+from);
+      return;
+    }
     if(!modulesReady){pendingScreen={kind,id};return;}
+    if(kind==='decree' && window.StudioDecree) {
+      if(dialog.open) close();
+      window.StudioDecree.open(document.activeElement,id);
+      return;
+    }
     if(kind==='reports') {
       window.GameReports.open(id,document.activeElement);return;
     }
@@ -232,7 +243,8 @@
     document.documentElement.dataset.gameSkin=location.pathname.split('/')[1];
     const style=document.createElement('link');style.rel='stylesheet';style.href='/game-details.css';
     const visuals=document.createElement('link');visuals.rel='stylesheet';visuals.href='/civic-visuals.css';
-    document.head.append(style,visuals);
+    const terminal=document.createElement('link');terminal.rel='stylesheet';terminal.href='/crt-panels.css';
+    document.head.append(style,visuals,terminal);
     dialog=document.createElement('dialog');dialog.className='game-details';dialog.setAttribute('aria-labelledby','gd-title');
     dialog.innerHTML='<header class="gd-head"><button type="button" class="gd-back" aria-label="返回上一层">返回</button><h2 id="gd-title" tabindex="-1"></h2><button type="button" class="gd-close">关闭</button></header><div class="gd-scroll"><div class="gd-content"></div><div id="decreeDock" hidden></div></div>';
     document.body.append(dialog);body=dialog.querySelector('.gd-content');dock=dialog.querySelector('#decreeDock');heading=dialog.querySelector('h2');back=dialog.querySelector('.gd-back');
@@ -263,9 +275,9 @@
       if(e.code==='Space'){e.preventDefault();togglePause();}
       else if(['+','=','-'].includes(e.key)){e.preventDefault();setSpeed(Math.min(5,Math.max(1,model.speed+(e.key==='-'?-1:1))));}
     });
-    Promise.all([loadScript('/game-text.js'),loadScript('/decree.js'),loadScript('/report-charts.js'),loadScript('/reports.js'),loadScript('/org-graph.js')]).then(()=>{
+    Promise.all([loadScript('/game-text.js'),loadScript('/decree.js'),loadScript('/report-charts.js'),loadScript('/report-figures.js'),loadScript('/fiscal-review.js'),loadScript('/event-digest.js'),loadScript('/reports.js'),loadScript('/institutions/links.js')]).then(()=>{
       // Place the theme after the legacy modules' base rules.
-      document.head.append(style,visuals);
+      document.head.append(style,visuals,terminal);
       modulesReady=true;refresh();setInterval(()=>{if(!document.hidden)refresh();},900);
       document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
       if(pendingScreen){const r=pendingScreen;pendingScreen=null;show(r.kind,r.id);}

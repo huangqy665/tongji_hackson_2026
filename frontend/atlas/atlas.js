@@ -20,9 +20,11 @@
 
   const state = {
     vm: null,
-    selectedRegionId: "industrial",
+    selectedRegionId: null,
     menuOpen: false,
     map: null,
+    topics: null,
+    districtFocus: null,
     overlay: null,
     unsubscribe: null
   };
@@ -50,7 +52,6 @@
 
     dom.speedBtns = Array.from(document.querySelectorAll(".atlas-speed-btn[data-speed]"));
     dom.regionMarkers = Array.from(document.querySelectorAll(".atlas-marker[data-region-id]"));
-    dom.regionFocusBtns = Array.from(document.querySelectorAll("[data-region-focus]"));
     dom.menuActions = Array.from(document.querySelectorAll("#atlasArchiveMenu .atlas-menu-action[data-ui-open]"));
   }
 
@@ -81,13 +82,17 @@
     const rect = dom.mapEl.getBoundingClientRect();
     const vw = Math.max(240, rect.width || window.innerWidth || 390);
     const vh = Math.max(200, rect.height || window.innerHeight || 844);
-    const coverScale = Math.max(vw / MAP_WIDTH, vh / MAP_HEIGHT);
+    // In portrait the land, including all three seats, must fit across the
+    // screen. Leave a water margin outside the 86% occupied by the coast.
+    const coverScale = vw <= 560
+      ? (vw - 12) / (MAP_WIDTH * 0.86)
+      : Math.max(vw / MAP_WIDTH, vh / MAP_HEIGHT);
     // The CRS is expressed in native image pixels at zoom 0, including
     // before Leaflet has assigned its first map zoom.
     return state.map.getScaleZoom(coverScale, 0);
   }
 
-  function resetMapView(regionId) {
+  function resetMapView() {
     if (!state.map) {
       return;
     }
@@ -96,11 +101,7 @@
     state.map.setMinZoom(minZoom);
     state.map.setMaxBounds(MAP_BOUNDS);
 
-    const targetId = regionId || state.selectedRegionId || "industrial";
-    const spec = REGION_ANCHORS[targetId] || REGION_ANCHORS.industrial;
-    const isPortrait = window.innerWidth <= 520;
-    const zoom = isPortrait ? Math.max(minZoom + 0.35, -0.45) : Math.max(minZoom, -0.65);
-    state.map.setView(toLatLng(spec), zoom, { animate: false });
+    state.map.setView([MAP_HEIGHT / 2, MAP_WIDTH / 2], minZoom, {animate:false});
     positionMarkersAboveFeatures();
   }
 
@@ -123,13 +124,15 @@
       interactive: false
     });
     overlay.addTo(map);
+    const districts = new Map();
     for (const [id, ring] of Object.entries(window.AtlasDistricts)) {
       const district = window.L.polygon(ring, {
         weight: 2, color: "#554b36", opacity: 0,
         fillColor: "#f2e9c9", fillOpacity: 0, bubblingMouseEvents: false
       }).addTo(map);
-      district.on("mouseover", () => district.setStyle({opacity: 0.65, fillOpacity: 0.08}));
-      district.on("mouseout", () => district.setStyle({opacity: 0, fillOpacity: 0}));
+      districts.set(id, district);
+      district.on("mouseover", () => district.setStyle(state.topics.style(id, true)));
+      district.on("mouseout", () => district.setStyle(state.topics.style(id, false)));
       district.on("click", () => {
         const marker = dom.regionMarkers.find(button => button.dataset.regionId === id);
         if (marker && !marker.disabled) {
@@ -147,7 +150,37 @@
 
     state.map = map;
     state.overlay = overlay;
-    resetMapView("industrial");
+    resetMapView();
+    state.topics = window.AtlasTopics.create({
+      map,
+      districts,
+      anchors: Object.fromEntries(Object.entries(REGION_ANCHORS).map(([id, spec]) => [id, toLatLng(spec)])),
+      host: document.getElementById("atlasTopics"),
+      returnLink: document.getElementById("atlasReturn"),
+      onChange: () => renderRegions(state.vm)
+    });
+    const requestedRegion = new URLSearchParams(location.search).get('region');
+    state.selectedRegionId = REGION_IDS.includes(requestedRegion) ? requestedRegion : null;
+    state.districtFocus = window.DistrictFocus.atlas({
+      host: document.getElementById('atlas-focus-host'),
+      onOffice: id => openSecondary('region', id),
+      onClear: clearRegion
+    });
+  }
+
+  function setSelectedRegion(id) {
+    state.selectedRegionId = id;
+    const address = new URL(location.href);
+    if (id) address.searchParams.set('region', id);
+    else address.searchParams.delete('region');
+    history.replaceState(history.state, '', address);
+    renderRegions(state.vm);
+  }
+
+  function clearRegion() {
+    const previous = state.selectedRegionId;
+    setSelectedRegion(null);
+    dom.regionMarkers.find(button => button.dataset.regionId === previous)?.focus({preventScroll:true});
   }
 
   function openSecondary(kind, id) {
@@ -175,11 +208,15 @@
     }
   }
 
-  function formatCompactStat(region) {
-    return Number.isFinite(region?.satisfaction) ? `满意度 ${region.satisfaction}%` : "";
-  }
-
   function renderRegions(vm) {
+    const address = new URL(location.href);
+    const topic = address.searchParams.get('topic') || 'terrain';
+    const back = new URL('/studio/index.html', location.href);
+    back.searchParams.set('topic', topic);
+    if (state.selectedRegionId) back.searchParams.set('region', state.selectedRegionId);
+    if (address.searchParams.get('from') === 'regions') back.searchParams.set('channel', 'regions');
+    document.getElementById('atlasReturn').href = back.pathname + back.search;
+    state.districtFocus?.update(vm, state.selectedRegionId, topic);
     const list = vm && Array.isArray(vm.regions) ? vm.regions : [];
     const byId = new Map();
     list.forEach((r) => {
@@ -193,7 +230,7 @@
       const spec = REGION_ANCHORS[id];
       const rec = byId.get(id);
       const name = (rec && rec.name) || (spec && spec.fallbackName) || "地区";
-      const meta = formatCompactStat(rec);
+      const meta = state.topics?.label(rec) || "";
       const selected = state.selectedRegionId === id;
 
       const nameEl = btn.querySelector('[data-role="region-name"]');
@@ -208,25 +245,6 @@
       btn.setAttribute("aria-pressed", String(selected));
     });
 
-    dom.regionFocusBtns.forEach((btn) => {
-      const id = btn.getAttribute("data-region-focus");
-      const rec = byId.get(id);
-      const spec = REGION_ANCHORS[id];
-      if (rec && rec.name && btn.dataset.customLabel !== "1") {
-        const shortName = rec.name.replace(/区$/, "") || rec.name;
-        if (btn.textContent !== shortName) {
-          btn.textContent = shortName;
-        }
-      } else if (spec && !rec && btn.dataset.customLabel !== "1") {
-        const shortFallback = spec.fallbackName.replace(/^北|西南|东南/, "").replace(/区$/, "") || spec.fallbackName;
-        if (btn.textContent !== shortFallback) {
-          btn.textContent = shortFallback;
-        }
-      }
-      const active = state.selectedRegionId === id;
-      btn.classList.toggle("is-active", active);
-      btn.setAttribute("aria-pressed", String(active));
-    });
   }
 
   function selectPrimaryMetrics(vm) {
@@ -418,6 +436,7 @@
 
   function applyVm(vm) {
     state.vm = vm || null;
+    state.topics?.update(state.vm);
     renderHud(state.vm);
     renderMetrics(state.vm);
     renderRegions(state.vm);
@@ -459,7 +478,7 @@
     if (dom.resetViewBtn) {
       dom.resetViewBtn.addEventListener("click", () => {
         setArchiveMenuOpen(false);
-        resetMapView(state.selectedRegionId);
+        resetMapView();
       });
     }
 
@@ -543,10 +562,26 @@
       if (evt.key === "Escape" && state.menuOpen) {
         evt.preventDefault();
         setArchiveMenuOpen(false, true);
+      } else if (evt.key === "Escape" && state.selectedRegionId && !evt.defaultPrevented &&
+                 !document.querySelector('dialog[open]') && evt.target.tagName !== 'SELECT') {
+        evt.preventDefault();
+        clearRegion();
       }
     });
 
     dom.regionMarkers.forEach((btn) => {
+      btn.addEventListener("focus", () => {
+        if (!btn.matches(':focus-visible')) return;
+        const top = document.getElementById('atlasMetricsBar').getBoundingClientRect().bottom;
+        const bottom = document.getElementById('atlasBottomBar').getBoundingClientRect().top;
+        const rect = btn.getBoundingClientRect();
+        if (rect.left < 0 || rect.right > innerWidth || rect.top < top || rect.bottom > bottom) {
+          state.map.panInside(toLatLng(REGION_ANCHORS[btn.dataset.regionId]), {
+            paddingTopLeft:[rect.width/2+4,top+rect.height+32],
+            paddingBottomRight:[rect.width/2+4,innerHeight-bottom], animate:false
+          });
+        }
+      });
       btn.addEventListener("click", (evt) => {
         evt.stopPropagation();
         const regionId = btn.getAttribute("data-region-id");
@@ -554,24 +589,7 @@
           return;
         }
         setArchiveMenuOpen(false);
-        state.selectedRegionId = regionId;
-        renderRegions(state.vm);
-        openSecondary("region", regionId);
-      });
-    });
-
-    dom.regionFocusBtns.forEach((btn) => {
-      btn.addEventListener("click", (evt) => {
-        evt.stopPropagation();
-        const regionId = btn.getAttribute("data-region-focus");
-        if (!regionId) {
-          return;
-        }
-        setArchiveMenuOpen(false);
-        state.selectedRegionId = regionId;
-        renderRegions(state.vm);
-        resetMapView(regionId);
-        openSecondary("region", regionId);
+        setSelectedRegion(state.selectedRegionId === regionId ? null : regionId);
       });
     });
 

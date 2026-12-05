@@ -54,7 +54,8 @@
   const say = (k, s) => { M.msg = { k, s }; };
   const bad = s => { say('e', s); drawForm(); };
   const root = h('section', { class: 'dd' }), head = h('div', { class: 'dd-h' }), form = h('div'), recs = h('div'), body = h('div', { class: 'dd-b' }, form, recs);
-  root.append(head, body);
+  const screenActions = h('div', {class:'dd-screen-actions'});
+  root.append(head, body, screenActions);
   const post = async (path, body) => {
     const gen = M.reqSeq;
     const snapSid = M.sid, snapLegacy = M.legacy, snapTick = M.tick, snapId = M.draft && M.draft.id, snapRaw = M.draft && M.draft.raw_text;
@@ -154,40 +155,64 @@
       say('o', r.queued ? `${fileNumber(d.id)}已排队，恢复运行后生效。` : `${fileNumber(d.id)}已生效${r.decree_version ? `，版本 ${r.decree_version}` : ''}。`);
     });
   };
-  const drawCompose = () => [
-    h('textarea', { class: 'dd-ta', 'aria-label':'政令原文', placeholder: '写下你要下达的政令…', oninput: e => { M.text = e.target.value; save(); } }, M.text),
-    h('div', { class: 'dd-row' }, h('span', { class: 'dd-n' }, '拟稿后核对政策解释，再予签发。'),
-      h('button', { class: 'dd-btn', type: 'button', disabled: M.busy, onclick: create }, '生成政令草案 ↗')),
-  ];
+  const inScreen = () => Boolean(root.closest('#decree-screen-slot'));
+  const drawCompose = () => {
+    const text = h('textarea', { class: 'dd-ta', 'aria-label':'政令原文', placeholder: '写下你要下达的政令…', oninput: e => { M.text = e.target.value; save(); } }, M.text);
+    const generate = h('button', { class: 'dd-btn', type: 'button', disabled: M.busy, onclick: create }, '生成政令草案 ↗');
+    if (inScreen()) return [text, h('div', {class:'dd-act-bar'}, h('span', {}, '下一步核对目标、期限及约束'), generate)];
+    return [text, h('div', { class: 'dd-row' }, h('span', { class: 'dd-n' }, '拟稿后核对政策解释，再予签发。'), generate)];
+  };
   const drawDraft = d => {
     const chk = (on, fn) => h('input', { type: 'checkbox', checked: on, onchange: e => { fn(e.target.checked); save(); } });
     const days = h('input', { class: 'dd-in', 'aria-label':'政令有效天数', type: 'number', min: 1, step: 1, value: d.days, oninput: e => { d.days = e.target.value; save(); } });
     const acts = pick('action_types');
-    return [
-      h('p', { class: 'dd-raw' }, `${fileNumber(d.id)}　${d.raw_text}`),
-      h('div', { class: 'dd-l' }, '目标（可多选）'),
-      ...pick('goal_types').map(g => h('label', { class: 'dd-chip' }, chk(d.goals.includes(key(g)), on => { d.goals = d.goals.filter(x => x !== key(g)).concat(on ? [key(g)] : []); }), nm(g))),
-      h('div', { class: 'dd-l' }, '硬约束（可不选）'),
-      ...pick('hard_constraint_types').map(c => {
+    const goals = pick('goal_types').map(g => h('label', { class: 'dd-chip' }, chk(d.goals.includes(key(g)), on => { d.goals = d.goals.filter(x => x !== key(g)).concat(on ? [key(g)] : []); }), nm(g)));
+    const constraints = pick('hard_constraint_types').map(c => {
         const k = key(c), s = d.cons[k] || (d.cons[k] = { on: false, v: '' }), set = e => { s.v = e.target.value; save(); };
         const field = k === 'forbid_action'
           ? h('select', { class: 'dd-in', 'aria-label':'选择禁止的行动', onchange: set }, h('option', { value: '' }, acts.length ? '选择行动' : '暂无登记行动'), ...acts.map(a => h('option', { value: key(a), selected: s.v === key(a) }, nm(a))))
           : h('input', { class: 'dd-in', 'aria-label':nm(c), type: 'number', min: 0, step: 'any', value: s.v, oninput: set });
         return h('div', { class: 'dd-cr' }, h('label', { class: 'dd-chip' }, chk(s.on, on => { s.on = on; }), nm(c)), field, h('span', { class: 'dd-n' }, UNIT[k] || ''));
-      }),
-      h('div', { class: 'dd-l' }, '期限（游戏日）'),
-      h('div', { class: 'dd-cr' }, days, ...[30, 90, 180, 360].map(n => h('button', { class: 'dd-tg', type: 'button', onclick: () => { d.days = days.value = n; save(); } }, n))),
-      h('div', { class: 'dd-row' },
-        h('button', { class: 'dd-tg', type: 'button', disabled: M.busy, onclick: () => { M.skip.push(String(d.id)); M.draft = null; save(); draw(true); } }, '另拟新稿'),
-        h('button', { class: 'dd-btn p', type: 'button', disabled: M.busy, onclick: submit }, M.paused ? '确认并排队　→' : '确认签发　→')),
-      M.paused && h('p', { class: 'dd-msg w' }, '模拟已暂停：确认后的政令先排队，恢复运行后生效。'),
-    ];
+      });
+    const screen = inScreen();
+    const presets = (screen ? [20,30,90,180,360] : [30,90,180,360]).map(n => h('button', {class:'dd-tg',type:'button',onclick:()=>{d.days=days.value=n;save();}}, n));
+    const newDraft = h('button', {class:'dd-tg',type:'button',disabled:M.busy,onclick:()=>{M.skip.push(String(d.id));M.draft=null;save();draw(true);}}, '另拟新稿');
+    const sign = h('button', {class:'dd-btn p',type:'button',disabled:M.busy,onclick:submit},M.paused ? '确认并排队　→' : '确认签发　→');
+    const raw = h('p', {class:'dd-raw'}, d.raw_text);
+    if (screen) {
+      const box = (title,...fields) => h('div',{class:'dd-blk'},h('div',{class:'dd-lbl'},title),...fields);
+      const spacious = matchMedia('(min-width:800px) and (min-height:520px)').matches;
+      const settings = h('details',{class:'dd-sec dd-limits',open:spacious||Object.values(d.cons).some(c=>c.on)},h('summary',{},'附加约束（可选）'),h('div',{class:'dd-crs'},constraints));
+      return [
+        h('div',{class:'dd-form-grid'},
+          h('div',{class:'dd-col'},
+            box('政令目标（至少一项）',h('div',{class:'dd-chips'},goals)),
+            box('有效期限（天）',h('div',{class:'dd-days-row'},days,...presets))),
+          h('div',{class:'dd-col'},h('details',{class:'dd-sec',open:spacious},h('summary',{},'政令原文'),raw),settings)),
+        h('div',{class:'dd-act-bar'},h('span',{},M.paused?'恢复走时后生效':'签发后生效'),h('div',{class:'dd-act-btns'},newDraft,sign))
+      ];
+    }
+    raw.prepend(fileNumber(d.id)+'　');
+    return [raw,h('div',{class:'dd-l'},'目标（可多选）'),...goals,h('div',{class:'dd-l'},'硬约束（可不选）'),...constraints,h('div',{class:'dd-l'},'期限（游戏日）'),h('div',{class:'dd-cr'},days,...presets),h('div',{class:'dd-row'},newDraft,sign),
+      M.paused&&h('p',{class:'dd-msg w'},'模拟已暂停：确认后的政令先排队，恢复运行后生效。')];
   };
-  const drawForm = () => form.replaceChildren(...[...(M.draft ? drawDraft(M.draft) : drawCompose()), M.msg && h('p', { class: 'dd-msg ' + M.msg.k }, M.msg.s)].filter(Boolean));
-  const drawRecs = () => recs.replaceChildren(h('div', { class: 'dd-l' }, '政令记录'), M.list.length
+  const drawForm = () => {
+    const fields = M.draft ? drawDraft(M.draft) : drawCompose();
+    screenActions.replaceChildren();
+    if (inScreen()) screenActions.append(fields.pop());
+    const notice = M.msg && h('p',{class:'dd-msg '+M.msg.k,role:M.msg.k==='e'?'alert':'status'},M.msg.s);
+    if (notice && (!M.draft || !inScreen() || M.msg.k!=='o')) {
+      if (inScreen()) fields.unshift(notice); else fields.push(notice);
+    }
+    form.replaceChildren(...fields.filter(Boolean));
+  };
+  const drawRecs = () => {const recordList = M.list.length
     ? h('ul', { class: 'dd-li' }, ...[...M.list].reverse().map(d => h('li', { class: 'dd-it' }, h('span', { class: 'dd-id' }, fileNumber(d.id)), h('span', { class: 'dd-tx', title: d.raw_text }, d.raw_text),
       h('span', { class: 'dd-pill dd-s-' + d.status }, (STATUS[d.status] || '办理中') + (d.status !== 'draft' && d.version ? ` · 第${d.version}版` : '')))))
-    : h('p', { class: 'dd-n' }, '尚无政令记录。'));
+    : h('p', { class: 'dd-n' }, '尚无政令记录。');
+    const open = Boolean(recs.querySelector('details[open]'));
+    recs.replaceChildren(...(inScreen() ? [h('details',{class:'dd-sec dd-history',open},h('summary',{},'政令记录 · '+M.list.length),recordList)] : [h('div',{class:'dd-l'},'政令记录'),recordList]));
+  };
   const drawHead = () => {
     const cnt = s => M.list.filter(d => d.status === s).length;
     head.replaceChildren(h('h3', { class: 'dd-t' }, '政令拟办'),
@@ -198,7 +223,7 @@
   const draw = force => {
     const a = document.activeElement, typing = form.contains(a) && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && a.type === 'number'));
     if (force) for (const k in sigs) delete sigs[k];
-    root.classList.toggle('dd-c', !M.open); body.hidden = !M.open;
+    root.classList.toggle('dd-c', !M.open); body.hidden = !M.open; screenActions.hidden = !M.open;
     if (!M.ready) {
       part('h', [M.open, 'loading'], () => head.replaceChildren(
         h('h3', { class: 'dd-t' }, '政令拟办'),

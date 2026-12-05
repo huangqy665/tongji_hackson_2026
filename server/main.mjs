@@ -76,7 +76,10 @@ async function api(method, url, data) {
       }
       return game.state();
     }
-    if (url === '/api/reports') return game.reports;
+    if (url === '/api/governance') return game.governance();
+    if (url === '/api/reports') return game.fiscalReports();
+    const observation = url.match(/^\/api\/reports\/observations\/(month|year)\/([1-9]\d*)$/);
+    if (observation) return game.reportObservation(observation[1], observation[2]);
     const evidence = url.match(/^\/api\/reports\/(\d+)\/evidence$/);
     if (evidence) return game.reportEvidence(Number(evidence[1]));
     const agent = url.match(/^\/api\/agents\/([\w-]+)$/);
@@ -132,9 +135,9 @@ const mimeTypes = new Map(Object.entries({
 async function staticFile(url, response) {
   // All scenes run in the same world. Keep their directory URLs canonical so
   // their styles, artwork and scripts can use relative paths.
-  const scene = url.match(/^\/(room|studio|atlas)(\/?)$/);
+  const scene = url.match(/^\/(room|studio|atlas|institutions)(\/?)$/);
   if (url === '/' || url === '/index.html' || (scene && !scene[2])) {
-    response.writeHead(302, { Location: scene ? '/' + scene[1] + '/' : '/room/' }).end();
+    response.writeHead(302, { Location: scene ? '/' + scene[1] + '/' : '/studio/' }).end();
     return;
   }
   let filename;

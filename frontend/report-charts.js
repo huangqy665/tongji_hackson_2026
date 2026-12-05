@@ -74,9 +74,9 @@
     const items = Array.isArray(r.records) ? r.records : Array.isArray(r.entries) ? r.entries : Array.isArray(r.items) ? r.items : [];
     if (!items.length) return wrap(`<p class="mu">该期暂无已入账记录</p>`);
     const ID_KEYS = ["ledger_id", "proposal_id", "reservation_id", "approval_ledger_id", "plan_id", "decree_id"];
-    const html = items.map((rec, i) => {
+    const html = global.CivicDigest.ledger(items, rec => {
       const name = (v) => global.GameText?.label(v) || '相关项目';
-      const sumText = rec && typeof rec.summary === "string" && rec.summary.trim() !== "" ? (global.GameText?.narrative(rec.summary) || rec.summary.trim()) : `第${i + 1}条账目`;
+      const sumText = rec && typeof rec.summary === "string" && rec.summary.trim() !== "" ? (global.GameText?.narrative(rec.summary) || rec.summary.trim()) : '已入账单据';
       const ids = ID_KEYS
         .filter((k) => rec && typeof rec[k] === "string" && rec[k].trim() !== "")
         .map((k) => `<li>${esc(name(k))}：${esc(name(rec[k].trim()))}</li>`);
@@ -95,7 +95,7 @@
       const idBlock = ids.length ? `<ul style="margin:4px 0;padding-left:18px">${ids.join("")}</ul>` : `<div class="mu">暂无编号</div>`;
       const acctBlock = acctLines.length ? `<ul style="margin:4px 0;padding-left:18px">${acctLines.join("")}</ul>` : `<div class="mu">暂无金额明细</div>`;
       return `<details style="margin:4px 0"><summary style="cursor:pointer">${esc(sumText)}</summary>${idBlock}${acctBlock}</details>`;
-    }).join("");
+    });
     return wrap(`<div>${html}</div>`);
   }
 

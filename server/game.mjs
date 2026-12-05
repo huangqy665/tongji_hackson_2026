@@ -114,7 +114,10 @@ export class Game {
       const entry = { ...event, id: event.id ?? `day-${event.tick}-${index + 1}` };
       this.events.push(entry);
       if (entry.type === 'monthly_report') {
-        this.reports.months.push(entry);
+        const regions = list(this.snapshot.regions).map(({ id, name, population, inventory, satisfaction }) => ({
+          id, name, population, satisfaction, inventory: { production_goods: inventory?.production_goods }
+        }));
+        this.reports.months.push({ ...entry, regions });
         if (this.reports.months.length > maxMonths) {
           this.monthEvidence.delete(this.reports.months.shift().month_index);
         }
@@ -137,19 +140,13 @@ export class Game {
     const agent_id = 'ministry_finance';
     const receipt = { session_id: this.reports.session_id, month_index, tick, agent_id };
     try {
-      let limit = 50;
-      let entries;
-      for (;;) {
-        const view = await this.kernel.call('get_agent_view', agent_id, limit);
-        if (view.error || !view.confirmed_deltas) throw Error('缺少主体可见账目');
-        entries = list(view.confirmed_deltas);
-        // A returns the most recent visible entries, oldest first. Expand only
-        // if the closing day's entries extend past its default 50-entry window.
-        const total = view.total_confirmed_deltas ?? entries.length;
-        if (entries[0]?.tick !== tick || entries.length < limit || limit >= total) break;
-        limit = Math.min(limit * 2, total);
-      }
-      this.monthEvidence.set(month_index, { ...receipt, available: true, entries: entries.filter(item => item.tick === tick) });
+      // A caps a subject's visible history at the latest 200 entries.
+      const view = await this.kernel.call('get_agent_view', agent_id, 200);
+      if (view.error || !view.confirmed_deltas) throw Error('缺少主体可见账目');
+      const entries = list(view.confirmed_deltas);
+      const possiblyTruncated = entries[0]?.tick === tick && view.total_confirmed_deltas > entries.length;
+      this.monthEvidence.set(month_index, { ...receipt, available: true, possibly_truncated: possiblyTruncated,
+        entries: entries.filter(item => item.tick === tick) });
     } catch (error) {
       console.error('月结凭据读取失败', month_index, error.message);
       this.monthEvidence.set(month_index, { ...receipt, available: false, entries: null });
@@ -160,6 +157,24 @@ export class Game {
     const evidence = this.monthEvidence.get(monthIndex);
     if (!evidence) throw new RequestError(404, '找不到该月报');
     return evidence;
+  }
+
+  async governance() {
+    const network = await this.kernel.call('get_governance_network');
+    return { ...network, edges: list(network.edges), session_id: this.reports.session_id, tick: this.snapshot.tick };
+  }
+
+  async fiscalReports() {
+    const { historical_samples: history } = await this.kernel.call('get_player_report', { limit: 0 });
+    return { ...this.reports, historical_samples: { ...history, months: list(history.months), years: list(history.years) } };
+  }
+
+  async reportObservation(period, index) {
+    const source_id = `chronicle:${period}:${index}`;
+    const trace = await this.kernel.call('get_trace', { source_id }, 'player_leader');
+    const observations = list(trace.observations);
+    if (!observations.length) throw new RequestError(404, '该期还没有结算样本');
+    return { ...trace, observations, session_id: this.reports.session_id };
   }
 
   async agent(id) {

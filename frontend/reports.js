@@ -1,7 +1,7 @@
 (() => {
   const FONT = '"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif';
   const state = {
-    sessionId: null, lastTick: null, days: [], months: [], snapshot: null,
+    sessionId: null, lastTick: null, days: [], months: [], observedMonths: [], snapshot: null,
     selectedMonth: null, evidenceOpen: false, evidenceCache: {}, renderedEvidenceKey: null, renderedEvidenceRec: null,
     statusText: '', isError: false, loading: false, lastTrigger: null
   };
@@ -50,13 +50,17 @@
     @media (max-width:640px){.rep-dlg{width:calc(100vw - 12px);max-height:calc(100dvh - 12px)}.rep-grid2{grid-template-columns:1fr}.rep-hd{padding:8px 10px}.rep-body{padding:10px}}
   `;
   document.head.appendChild(style);
+  const fiscalStyle = document.createElement('link');
+  fiscalStyle.rel = 'stylesheet';
+  fiscalStyle.href = '/fiscal-review.css';
+  document.head.append(fiscalStyle);
 
   const dlg = document.createElement('dialog');
   dlg.className = 'rep-dlg panel';
   dlg.setAttribute('aria-labelledby', 'rep-title');
   dlg.innerHTML = `
     <div class="rep-hd tb">
-      <h2 class="rep-title" id="rep-title">财政与月结档案</h2>
+      <h2 class="rep-title" id="rep-title">财政月报</h2>
       <div class="rep-controls">
         <select id="rep-month" aria-label="选择期数"></select>
         <button type="button" id="rep-audit" class="rep-btn primary">核对月结账目</button>
@@ -84,12 +88,34 @@
   const monthsEl = dlg.querySelector('#rep-months');
   const regionsEl = dlg.querySelector('#rep-regions');
   const evidenceEl = dlg.querySelector('#rep-evidence');
+  const figuresRendered = new Map();
+  const pendingEvidence = new Set();
+
+  function paintFigure(section, period, html) {
+    const previous = figuresRendered.get(section);
+    if (previous?.period === period && previous.html === html) return;
+    const preserve = previous?.period === period;
+    const expanded = preserve && section.querySelector('details')?.open;
+    const active = section.contains(document.activeElement) ? document.activeElement : null;
+    const description = active?.getAttribute('aria-label');
+    section.innerHTML = html;
+    const details = section.querySelector('details');
+    if (expanded && details) details.open = true;
+    if (preserve && active) {
+      const target = description
+        ? [...section.querySelectorAll('[aria-label]')].find(el => el.getAttribute('aria-label') === description)
+        : active.tagName === 'SUMMARY' && details?.querySelector('summary');
+      if (target) target.focus({preventScroll:true});
+    }
+    figuresRendered.set(section, {period, html});
+  }
 
   function applySession(newSid) {
     if (!newSid) return;
     if (state.sessionId && state.sessionId !== newSid) {
       state.days = [];
       state.months = [];
+      state.observedMonths = [];
       state.selectedMonth = null;
       state.evidenceOpen = false;
       state.evidenceCache = {};
@@ -127,6 +153,7 @@
         if (!state.sessionId && data?.session_id) state.sessionId = data.session_id;
         state.days = Array.isArray(data.days) ? [...data.days].sort((a, b) => (Number(a.tick) || 0) - (Number(b.tick) || 0)) : [];
         state.months = Array.isArray(data.months) ? [...data.months].sort((a, b) => (Number(a.month_index) || 0) - (Number(b.month_index) || 0)) : [];
+        state.observedMonths = Array.isArray(data.historical_samples?.months) ? data.historical_samples.months : [];
         state.isError = false;
         state.statusText = state.days.length ? '' : '当前暂无日度记录，仅显示可用档案状态。';
       } catch (err) {
@@ -155,23 +182,37 @@
     return last ? Number(last.month_index) : 1;
   }
 
+  function shouldRetryFiscalEvidence(record, monthIndex) {
+    if (!record || typeof record !== "object" || record.available !== true) return true;
+    if (monthIndex <= 120 && (!record.observation || typeof record.observation !== "object")) return true;
+    return false;
+  }
+
   async function loadEvidence(mIdx) {
     const activeSid = state.sessionId || '';
     const key = `${activeSid}:${mIdx}`;
     if (state.evidenceCache[key]) { renderEvidence(state.evidenceCache[key], key); return; }
+    if (pendingEvidence.has(key)) return;
+    pendingEvidence.add(key);
     evidenceEl.hidden = false;
     state.renderedEvidenceKey = null;
     state.renderedEvidenceRec = null;
     evidenceEl.innerHTML = '<h3>财政部月结账目核对</h3><p>正在读取月结当日的可见账目…</p>';
-    try {
-      const rec = await fetchJson(`/api/reports/${encodeURIComponent(mIdx)}/evidence`);
-      if ((state.sessionId || '') !== activeSid) return;
-      if (rec?.session_id && state.sessionId && rec.session_id !== state.sessionId) return;
-      state.evidenceCache[key] = rec || { available: false };
-    } catch (err) {
-      if ((state.sessionId || '') !== activeSid) return;
-      state.evidenceCache[key] = { available: false, _err: err?.message || '无法读取月结账目' };
-    }
+    const period = encodeURIComponent(mIdx);
+    const [ledger, trace] = await Promise.allSettled([
+      fetchJson(`/api/reports/${period}/evidence`),
+      fetchJson(`/api/reports/observations/month/${period}`)
+    ]);
+    pendingEvidence.delete(key);
+    if (state.sessionId !== activeSid) return;
+    const receipt = ledger.status === 'fulfilled' && ledger.value?.session_id === activeSid
+      ? ledger.value : {available:false, _err:ledger.reason?.message};
+    const verified = trace.status === 'fulfilled' && trace.value?.session_id === activeSid
+      ? trace.value.observations : [];
+    const expectedSource = state.observedMonths.find(row => row.period_index === mIdx)?.source_id;
+    const observation = Array.isArray(verified) && verified.find(row =>
+      expectedSource && row?.period_index === mIdx && row.complete && row.source_id === expectedSource);
+    state.evidenceCache[key] = {...receipt, observation};
     if ((state.sessionId || '') === activeSid && targetEvidenceMonth() === mIdx && state.evidenceOpen) renderEvidence(state.evidenceCache[key], key);
   }
 
@@ -198,15 +239,21 @@
     evidenceEl.hidden = false;
     if (key && state.renderedEvidenceKey === key && state.renderedEvidenceRec === rec) return;
     const mIdx = targetEvidenceMonth();
-    const scopeNote = '<p>这里列出月结当日财政部有权查看的已入账记录。</p>';
+    const scopeNote = rec?.possibly_truncated
+      ? '<p>这里只列月结当日财政部最近可见的最多 200 笔记录，小计仅涵盖列出的账目。</p>'
+      : '<p>这里列出月结当日财政部有权查看的已入账记录。</p>';
+    const sample = rec?.observation;
+    const source = sample
+      ? `<p class="fr-attr-muted">统计原档 · 第 ${esc(sample.from_tick)}–${esc(sample.to_tick)} 日，共 ${esc(sample.sample_count)} 天，来源 <code>${esc(sample.source_id)}</code>。</p>`
+      : '<p class="fr-attr-muted">该期月度统计原档暂不可核对。</p>';
     if (!rec || rec.available === false) {
-      evidenceEl.innerHTML = `<h3>第 ${esc(mIdx)} 月财政部账目核对</h3>${scopeNote}<p>${esc(rec?._err || '该期凭据读取失败。')}</p>`;
+      evidenceEl.innerHTML = `<h3>第 ${esc(mIdx)} 月财政部账目核对</h3>${source}${scopeNote}<p>${esc(rec?._err || '该期凭据读取失败。')}</p>`;
       state.renderedEvidenceKey = key;
       state.renderedEvidenceRec = rec;
       return;
     }
     const html = hasCharts() ? window.ReportCharts.evidence(rec) : '<p>凭据展示暂未载入，请重新打开。</p>';
-    evidenceEl.innerHTML = `<h3>第 ${esc(mIdx)} 月财政部账目核对</h3>${scopeNote}${html}`;
+    evidenceEl.innerHTML = `<h3>第 ${esc(mIdx)} 月财政部账目核对</h3>${source}${scopeNote}${html}`;
     state.renderedEvidenceKey = key;
     state.renderedEvidenceRec = rec;
   }
@@ -215,6 +262,7 @@
     syncMonthSelect();
     const hasSettledMonth = state.months.length > 0;
     auditBtn.disabled = !hasSettledMonth;
+    auditBtn.textContent = hasSettledMonth ? `核对第 ${targetEvidenceMonth()} 月账目` : '核对月结账目';
     if (!hasSettledMonth && state.evidenceOpen) {
       state.evidenceOpen = false;
       state.renderedEvidenceKey = null;
@@ -224,12 +272,6 @@
     const isHist = state.selectedMonth !== null;
     const mObj = isHist ? state.months.find((m) => Number(m.month_index) === Number(state.selectedMonth)) : null;
     const mTick = mObj != null ? Number(mObj.tick) : null;
-    const daysSlice = !isHist
-      ? state.days.slice(-30)
-      : (mTick != null && Number.isFinite(mTick) ? state.days.filter((d) => { const t = Number(d.tick); return Number.isFinite(t) && t >= mTick - 30 && t <= mTick; }) : []);
-    const monthsSlice = !isHist
-      ? state.months.slice(-6)
-      : state.months.filter((m) => Number(m.month_index) <= Number(state.selectedMonth)).slice(-6);
     const snap = !isHist ? state.snapshot : (state.snapshot && mTick != null && Number(state.snapshot.tick) === mTick ? state.snapshot : null);
     const macro = dlg.querySelector('#rep-macro');
     macro.hidden = !snap?.macro || !window.GameText;
@@ -244,11 +286,21 @@
       macro.querySelector('div').innerHTML = `<table class="tb"><tbody>${rows.join('')}</tbody></table>`;
     }
 
-    treasuryEl.innerHTML = `<h3>日财政走势</h3>` + (hasCharts() ? window.ReportCharts.treasury(daysSlice) : `<p>暂无图表组件（${daysSlice.length} 条日记录）</p>`);
-    monthsEl.innerHTML = `<h3>月度对照</h3>` + (hasCharts() ? window.ReportCharts.months(monthsSlice) : `<p>暂无月报数据（${monthsSlice.length} 期）</p>`);
-    regionsEl.innerHTML = `<h3>${isHist ? '当时三区状态' : '当前三区'}</h3>` + (snap?.regions && hasCharts()
-      ? window.ReportCharts.regions(snap)
-      : `<p>${isHist ? '该历史期点暂无可用区域快照。' : '等待当前区域快照数据…'}</p>`);
+    const summaryKey = state.sessionId + '/' + (state.selectedMonth ?? 'now');
+    const prior = treasuryEl.querySelector('details');
+    const preserve = treasuryEl.dataset.period === summaryKey;
+    const expanded = preserve && prior?.open;
+    const focused = preserve && prior?.querySelector('summary') === document.activeElement;
+    treasuryEl.dataset.period = summaryKey;
+    treasuryEl.innerHTML = '<h3>国库收支</h3>' + window.FiscalReview.summary(state.days, state.months, state.selectedMonth, state.observedMonths);
+    const nextDetails = treasuryEl.querySelector('details');
+    if (expanded && nextDetails) nextDetails.open = true;
+    if (focused) nextDetails?.querySelector('summary')?.focus({preventScroll:true});
+    const regionSnapshot = isHist && Array.isArray(mObj?.regions) ? mObj : snap;
+    paintFigure(monthsEl, summaryKey, window.CivicReportFigures.months(state.months, state.selectedMonth));
+    paintFigure(regionsEl, summaryKey, regionSnapshot?.regions
+      ? window.CivicReportFigures.regions(regionSnapshot)
+      : `<p>${isHist ? '该期未留存地区读数。' : '正在读取地区数据…'}</p>`);
 
     if (state.evidenceOpen) {
       const mIdx = targetEvidenceMonth();
@@ -305,7 +357,12 @@
   auditBtn.addEventListener('click', () => {
     if (auditBtn.disabled || state.months.length === 0) return;
     state.evidenceOpen = !state.evidenceOpen;
-    if (state.evidenceOpen) loadEvidence(targetEvidenceMonth());
+    if (state.evidenceOpen) {
+      const month = targetEvidenceMonth();
+      const key = `${state.sessionId}:${month}`;
+      if (shouldRetryFiscalEvidence(state.evidenceCache[key], month)) delete state.evidenceCache[key];
+      loadEvidence(month);
+    }
     else { state.renderedEvidenceKey = null; state.renderedEvidenceRec = null; evidenceEl.hidden = true; }
   });
 

@@ -591,6 +591,8 @@ body.atlas-body {
 
 /* 窄屏竖屏（如 390x844）：消除状态与指标重叠，分区快捷与缩放/复位分两组堆叠 */
 @media (max-width: 560px) {
+  .atlas-map.leaflet-container { background-color: #537c8e; }
+
   html.atlas-root,
   body.atlas-body {
     font-size: 13px;

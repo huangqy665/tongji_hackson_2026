@@ -1,12 +1,14 @@
 # 本地游戏接口
 
-网页入口为 `frontend/index.html`。HTTP 服务与网页同源，JSON 请求使用 `Content-Type: application/json`。各客户端共享一局 A 内核和一个时钟，首次读取状态时启动。1× 时每五秒推进一个游戏日，5× 时每秒推进一日。所有档位均按日依次结算。
+玩家入口为 `/studio/`。HTTP 服务与网页同源，JSON 请求使用 `Content-Type: application/json`。各客户端共享一局 A 内核和一个时钟，首次读取状态时启动。1× 时每五秒推进一个游戏日，5× 时每秒推进一日。所有档位均按日依次结算。
 
 | 调用 | 用途及返回 |
 | --- | --- |
 | `GET /api/state` | `{session_id,snapshot,speed,events,decrees,regional_offices}`。speed 是 1 至 5 的整数。regional_offices 将地区 id 映射到地方治理主体 id 数组，由 A 的地方主体辖区视野生成。 |
-| `GET /api/reports` | 当前局的 `{session_id,days,months}`。每日留存 tick、date、treasury_balance、treasury_available、treasury_locked；月报保留 A 的 month_index、tick、date、metrics、summary 和事件 id。 |
-| `GET /api/reports/:monthIndex/evidence` | 返回 `{session_id,month_index,tick,agent_id,available,entries}`。monthIndex 从 1 起，agent_id 为 ministry_finance。entries 是月结当日财政部有权看到的已入账记录，保留 A 提供的关联编号。 |
+| `GET /api/governance` | 当前局号、tick 及 A 的人物、职务、机构、制度关系和类型。制度边有方向和有效状态。近期实际往来另取自快照。 |
+| `GET /api/reports` | 当前局的 `{session_id,days,months,historical_samples}`。days 保存国库逐日余额、可用与预留。months 保存月结事件及三区月末读数。historical_samples 是 A 在前十个游戏年按日结算后形成的月度、年度统计，含实际收支合计、日均值和样本天数。 |
+| `GET /api/reports/observations/:period/:index` | period 为 month 或 year，期数从 1 起。按 A 的 source_id 回查，返回当前局号与 observations。正在进行的期间可有部分样本，尚未取样返回 404。 |
+| `GET /api/reports/:monthIndex/evidence` | 返回月结当日财政部可见的已入账记录、局号和取证状态。possibly_truncated 为真表示内核最近 200 笔的读取上限可能截断了当天明细。全月收支见 historical_samples。 |
 | `GET /api/agents/:id` | 主体视野，含 `agent_id,agent_name,clearance,visible_state,confirmed_deltas,execution_results`。 |
 | `POST /api/pause` | `{paused:true或false}`，返回最新 state。 |
 | `POST /api/speed` | `{speed:2}`，接受 1 至 5 的整数。改变速度保留当日进度；暂停期间可预选恢复后的速度。返回最新 state。 |

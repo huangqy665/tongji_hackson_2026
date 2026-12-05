@@ -6,9 +6,13 @@
   <title>国家模拟器 · 疆域测绘版</title>
   <link rel="stylesheet" href="/atlas/leaflet/leaflet.css">
   <link rel="stylesheet" href="/atlas/atlas.css">
+  <link rel="stylesheet" href="/atlas/topics.css">
+  <link rel="stylesheet" href="/atlas/district-focus.css">
   <script defer src="/atlas/leaflet/leaflet.js"></script>
   <script defer src="/atlas/districts.js"></script>
   <script defer src="/game-ui.js"></script>
+  <script defer src="/atlas/topics.js"></script>
+  <script defer src="/atlas/district-focus.js"></script>
   <script defer src="/atlas/atlas.js"></script>
 </head>
 <body class="atlas-body">
@@ -86,7 +90,7 @@
           <rect x="14" y="12" width="2" height="3" fill="#ffd466"/>
         </svg>
         <h1 class="atlas-game-title">国家模拟器</h1>
-        <a class="atlas-link-btn px-frame-metal" href="/room/">指挥舱</a>
+        <a id="atlasReturn" class="atlas-link-btn px-frame-metal" href="/studio/index.html?topic=terrain">返回</a>
       </div>
 
       <div class="atlas-clock" role="group" aria-label="游戏时间与档速控制">
@@ -116,15 +120,14 @@
       </div>
     </header>
 
-    <section id="atlasMetricsBar" class="atlas-hud atlas-metrics-bar" aria-label="核心国家指标">
+    <section id="atlasMetricsBar" class="atlas-hud atlas-metrics-bar" aria-label="国家指标与专题图例">
       <div id="atlasMetricsList" class="atlas-metrics-list"></div>
+      <div id="atlasTopics"></div>
+      <div id="atlas-focus-host"></div>
     </section>
 
     <nav id="atlasBottomBar" class="atlas-hud atlas-bottom-bar" aria-label="指令与视角操作">
-      <div class="atlas-quick-regions" role="group" aria-label="分区快捷定位与详情">
-        <button type="button" class="atlas-btn atlas-btn-sm px-frame-paper" data-region-focus="industrial">工业区</button>
-        <button type="button" class="atlas-btn atlas-btn-sm px-frame-paper" data-region-focus="agricultural">农业区</button>
-        <button type="button" class="atlas-btn atlas-btn-sm px-frame-paper" data-region-focus="admin_commercial">政商区</button>
+      <div class="atlas-quick-regions" role="group" aria-label="地图缩放与复位">
         <button id="atlasZoomIn" type="button" class="atlas-btn atlas-btn-sm atlas-zoom-btn px-frame-metal" aria-label="放大地图" title="放大地图">+</button>
         <button id="atlasZoomOut" type="button" class="atlas-btn atlas-btn-sm atlas-zoom-btn px-frame-metal" aria-label="缩小地图" title="缩小地图">−</button>
         <button id="atlasResetViewBtn" type="button" class="atlas-btn atlas-btn-sm px-frame-metal">复位</button>

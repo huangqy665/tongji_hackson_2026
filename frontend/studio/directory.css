@@ -1,0 +1,63 @@
+/* The same instrument drawer opens from either pair of stations. */
+dialog.sec-dialog {
+  width: min(92vw, 440px);
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: 16px;
+  background: #18151c;
+  color: #f3ece0;
+  border: 1px solid #493e36;
+  border-radius: 6px;
+  font-family: var(--civic-font-sans, "Microsoft YaHei", "PingFang SC", sans-serif);
+}
+.sec-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+.sec-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px solid #493e36;
+  padding-bottom: 8px;
+  margin-bottom: 12px;
+}
+.sec-head h2 { margin: 0; font-size: 16px; }
+.sec-close {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  padding: 4px 10px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.sec-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.sec-grid :is(button, a) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 8px 10px;
+  background: #241f29;
+  color: inherit;
+  border: 1px solid #493e36;
+  border-radius: 4px;
+  text-decoration: none;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.sec-grid :is(button, a):is(:hover, :focus-visible),
+.sec-close:focus-visible {
+  border-color: #e06d3b;
+  outline: 2px solid #e06d3b;
+  outline-offset: 1px;
+}
+.sec-meta { margin-top: 12px; color: #b7ab9a; font-size: 12px; line-height: 1.5; }
+@media (pointer: coarse) {
+  .sec-grid :is(button, a), .sec-close { min-height: 44px; }
+}
