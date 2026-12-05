@@ -55,18 +55,36 @@ test('real HTTP → Python local rules → one Lua world; pause, IDs, resume, re
   await post('/api/speed', { speed: 5 }, 'speed-five');
   await delay(200);
   assert.equal((await get('/api/state')).snapshot.tick, paused.snapshot.tick);
-  const drafted = await post('/api/decrees', { text: '保障粮食供应' }, 'draft-one');
-  const duplicate = await post('/api/decrees', { text: '保障粮食供应' }, 'draft-one');
+  const text = '未来90天，财政支出不超过80，粮食预算至少35，优先发展工业';
+  const drafted = await post('/api/decrees', { text }, 'draft-one');
+  assert.equal(drafted.status, 200);
+  assert.equal(drafted.data.interpreter, 'rules-v1');
+  assert.equal(drafted.data.can_confirm, true);
+  assert.equal(drafted.data.interpretation.duration_ticks, 90);
+  assert.ok(drafted.data.interpretation.hard_constraints.some(rule => rule.type === 'max_fiscal_spend' && rule.limit === 80));
+  assert.ok(drafted.data.interpretation.hard_constraints.some(rule => rule.type === 'min_food_budget' && rule.limit === 35));
+  const duplicate = await post('/api/decrees', { text }, 'draft-one');
   assert.deepEqual(duplicate, drafted);
   assert.equal((await post('/api/decrees', { text: '不同命令' }, 'draft-one')).status, 409);
   const id = drafted.data.decree.id;
-  const confirmation = { interpretation: { goals: ['ensure_food_supply'], duration_ticks: 90 } };
+  assert.equal((await get(`/api/decrees/${id}/draft`)).draft.draft_revision, 1);
+  const saved = await post(`/api/decrees/${id}/draft`, { draft_revision: 1,
+    interpretation: { ...drafted.data.interpretation, duration_ticks: 30, scope: { agents: ['ministry_finance'], regions: [] } },
+    acknowledge_warnings: false }, 'save-one');
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.draft.draft_revision, 2);
+  assert.equal((await post(`/api/decrees/${id}/confirm`, { draft_id: id, draft_revision: 1 }, 'stale-confirm')).status, 409);
+  assert.equal((await post(`/api/decrees/${id}/confirm`, { draft_id: id, draft_revision: 2,
+    interpretation: { goals: ['raise_employment'] } }, 'forged-confirm')).status, 400);
+  const confirmation = { draft_id: id, draft_revision: 2 };
   const confirmed = await post(`/api/decrees/${id}/confirm`, confirmation, 'confirm-one');
   assert.equal(confirmed.data.queued, true);
   assert.deepEqual(await post(`/api/decrees/${id}/confirm`, confirmation, 'confirm-one'), confirmed);
   assert.equal((await get('/api/state')).decrees.filter(d => d.id === id).length, 1);
   const resumed = (await post('/api/pause', { paused: false }, 'resume-one')).data;
   assert.equal(resumed.decrees.find(d => d.id === id).status, 'active');
+  assert.deepEqual(resumed.decrees.find(d => d.id === id).scope.agents, ['ministry_finance']);
+  assert.equal(resumed.decrees.find(d => d.id === id).expiry_tick - resumed.decrees.find(d => d.id === id).effective_tick, 30);
   assert.ok(resumed.events.some(e => e.type === 'decree_activated' && e.decree_id === id));
   await until(async () => (await get('/api/state')).snapshot.tick > paused.snapshot.tick, 4000);
 
@@ -130,7 +148,8 @@ test('native event cursor preserves immediate decrees and calendar monthly repor
   t.after(() => kernel.close());
   const game = new Game(kernel); await game.reset();
   const { decree } = await game.submit('促进就业');
-  await game.confirm(decree.id, { goals: ['raise_employment'], duration_ticks: 90 });
+  const preview = await game.saveDraft(decree.id, 1, { goals: ['raise_employment'], duration_ticks: 90 }, false);
+  await game.confirm(decree.id, preview.draft.draft_revision);
   assert.ok(game.events.some(e => e.type === 'decree_activated' && e.decree_id === decree.id));
   for (let day = 0; day < 30; day++) await game.step();
   assert.equal(game.reports.months.length, 1);

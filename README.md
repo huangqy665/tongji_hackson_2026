@@ -19,11 +19,11 @@ npm start
 | [组织谱系](http://127.0.0.1:4173/institutions/index.html?from=studio) | 点名牌聚焦到主体，查看登记职务、在任人和有方向的制度关系。切到「近期往来」查看交易、拨付等实际记录。 |
 | [地图](http://127.0.0.1:4173/atlas/) | 选择地区和专题，比较两区数据或查看属地机构。 |
 
-首次读取整局状态或连接状态流时开始计时。1× 下五秒推进一个游戏日，支持暂停和 1×～5×。空格暂停或继续，加减键调速。暂停中可以拟办政令，手动核对目标、约束和期限并确认排队。恢复后先处理玩家命令，再复核排队的主体决定。每 30 个游戏日结算月报，可查国库月内流入、流出和日均指标，另可查看月结当日财政部可见的账目。[详细操作](docs/双版游戏界面.md)
+首次读取整局状态或连接状态流时开始计时。1× 下五秒推进一个游戏日，支持暂停和 1×～5×。空格暂停或继续，加减键调速。暂停中可以拟办政令，核对解释预览、保存修改并签发。恢复后先处理玩家命令，再复核排队的主体决定。每 30 个游戏日结算月报，可查国库月内流入、流出和日均指标，另可查看月结当日财政部可见的账目。[详细操作](docs/双版游戏界面.md)
 
-## 启用主体决策
+## 启用主体决策与政令解释
 
-完整的主体决策需要 Python 3.11+ 与 `requirements-b.txt` 中的 Pydantic 2。Python 缺失或启动失败时，Lua 与网页仍可运行，`decision_runtime.worker_status` 和服务终端会报告原因，主体自动决策暂停。Python 决策进程只在 Lua 给出的候选中选择。网页运行无需安装独立开发示例使用的 Lupa。
+主体自动决策和中文政令规则解释需要 Python 3.11+ 与 `requirements-b.txt` 中的 Pydantic 2。Python 缺失或启动失败时，Lua 与网页仍可运行，`decision_runtime.worker_status` 和服务终端会报告原因，主体自动决策暂停。政令原文仍可登记，解释不可用时可在草案中手动补全条款。Python 负责选择 Lua 给出的主体候选及解释政令草案，最终校验和执行均由 Lua 负责。网页运行无需安装独立开发示例使用的 Lupa。
 
 Windows PowerShell 可使用已安装的 Python 3.11 或更新版本创建项目虚拟环境。例如：
 
@@ -42,7 +42,7 @@ python3 -m venv .venv
 PYTHON_BIN="$PWD/.venv/bin/python" npm start
 ```
 
-默认 `DECISION_MODE=local`，按本地策略选择，无需模型密钥。显式设置为 `jev` 才尝试调用 Jev。当前 OpenRouter 提供方需要 `OPENROUTER_API_KEY`，决策记录分别标出实际选择来源、失败和超时。自然语言政令的结构化条款仍由玩家核对。[Jev 接入说明](B_JEV_INTEGRATION.md)
+默认 `DECISION_MODE=local`，按本地策略选择，无需模型密钥。显式设置为 `jev` 才尝试调用 Jev。当前 OpenRouter 提供方需要 `OPENROUTER_API_KEY`，决策记录分别标出实际选择来源、失败和超时。政令草案的限定规则解释独立于模型选择。[Jev 接入说明](B_JEV_INTEGRATION.md)
 
 | 环境变量 | 用途 |
 | --- | --- |
@@ -51,6 +51,10 @@ PYTHON_BIN="$PWD/.venv/bin/python" npm start
 | `PYTHON_BIN` | 指定已安装上述依赖的 Python 解释器路径 |
 | `DECISION_MODE` | `local` 或 `jev`，默认 `local` |
 | `DECISION_TIMEOUT_MS` | 决策现实时间上限，范围为 100 至 120000 毫秒。默认本地模式为 3000 毫秒，Jev 模式为 15000 毫秒 |
+
+## 政令从原文到签发
+
+例如，在政务厅输入「针对商业银行，未来30天，禁止新增贷款」。本地解释器 `rules-v1` 从已登记词典和限定中文表达中提出主体范围、期限与约束。玩家可以修改建议，保存新版本后签发。未修改且无待处理提示时可直接签发预览版本。警告需要核对，未知范围需要玩家选择或确认，错误条款需要修正。签发后的执行情况在政令案卷中查看。[政令流程和支持的表达](B_DECREE_PIPELINE.md)
 
 ## 新禁令、施工与贷款
 
@@ -64,7 +68,7 @@ PYTHON_BIN="$PWD/.venv/bin/python" npm start
 | --- | --- |
 | `lua_kernel/` | A 岗维护世界、权限、政令、合法候选、项目、信用、原子账本和事实事件 |
 | `server/` | 唯一 Lua 宿主、时钟、有序写入、Python 调度和 HTTP |
-| `services/`、`jev/`、`scheduler/`、`contract/` | B 岗 JSONL 决策服务、本地与 Jev 提供方、数据协议 |
+| `services/`、`jev/`、`scheduler/`、`contract/` | B 岗 JSONL 决策服务、中文政令解释器、本地与 Jev 提供方、数据协议 |
 | `frontend/` | C 岗政务厅、地图、机构、政令和报告 |
 | `lua/live_bridge.py`、`examples/` | 独立开发和联调示例，使用与网页分开的测试对局 |
 

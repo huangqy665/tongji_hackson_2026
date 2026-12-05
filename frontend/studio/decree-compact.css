@@ -362,3 +362,12 @@ html[data-game-skin] #view-decree #decree-back {font:600 14px/1.2 var(--civic-fo
   #view-decree #decree-screen-slot .dd-form-grid .dd-col:last-child {display:grid;grid-template-columns:1fr 1fr}
   #view-decree #decree-screen-slot .dd-col:last-child .dd-sec[open] {grid-column:1/-1}
 }
+
+#decree-screen-slot .dd-b{flex:1 1 auto;min-height:0;overflow-y:auto}
+#decree-screen-slot .dd-fieldset{display:grid;grid-template-columns:1fr;gap:6px 12px}
+#decree-screen-slot .dd-fieldset > :is(p, textarea, .dd-diagnostics){grid-column:1/-1}
+#decree-screen-slot .dd-raw{grid-column:1/-1}
+@media (min-width:768px){#decree-screen-slot .dd-fieldset{grid-template-columns:repeat(2,minmax(0,1fr))}}
+#decree-screen-slot .dd-screen-actions[hidden] {display:none}
+#decree-screen-slot .dd-fieldset > * {min-width:0}
+#decree-screen-slot .dd-screen-actions {gap:4px;padding:4px 6px;margin:0;flex-wrap:wrap}

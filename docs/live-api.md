@@ -1,6 +1,6 @@
 # 本地游戏接口
 
-玩家入口为 `/studio/`。网页与 HTTP 服务同源，默认端口 4173。Lua 加载内核时创建本局世界；Node 接用此世界、保存唯一时钟，Python 只返回候选选择。首次读取状态或建立状态流后开始计时。1× 每五秒推进一个游戏日，5× 每秒推进一日。连接、重连或刷新页面都复用当前局，确认重新开局才会在运行中的服务内替换世界。
+玩家入口为 `/studio/`。网页与 HTTP 服务同源，默认端口 4173。Lua 加载内核时创建本局世界；Node 接用此世界、保存唯一时钟，Python 返回主体的候选选择或政令草案的解释。首次读取状态或建立状态流后开始计时。1× 每五秒推进一个游戏日，5× 每秒推进一日。连接、重连或刷新页面都复用当前局，确认重新开局才会在运行中的服务内替换世界。
 
 ## 路由
 
@@ -17,18 +17,22 @@
 | `POST /api/pause` | `paused` 为布尔值，返回整局状态。 |
 | `POST /api/speed` | `speed` 为 1 至 5 的整数。保留当日进度，暂停期间可预选恢复后的速度。 |
 | `POST /api/reset` | 对应玩家确认「重新开局」。取消旧局任务，替换 Lua 世界，重置速度为 1×，返回新局号与状态。 |
-| `POST /api/decrees` | `text` 为政令原文，返回 `decree` 和 `registered_dictionary`，新草案编号为 `decree.id`。 |
-| `POST /api/decrees/:id/confirm` | `interpretation` 为玩家核对的结构化条款，返回 Lua 的确认或排队回执。 |
+| `POST /api/decrees` | `text` 为政令原文。登记后请求 B 规则解释，返回 `decree`、`draft`、`interpretation`、`diagnostics`、`interpreter`、`can_confirm`、`registered_dictionary` 与局号等预览字段。 |
+| `GET /api/decrees/:id/draft` | 读取本局服务端草案的当前版本与完整预览。 |
+| `POST /api/decrees/:id/draft` | 提交当前 `draft_revision` 和修改后的 `interpretation`。核对警告时发送 `acknowledge_warnings: true`，明确采用当前范围可发送 `scope_confirmed: true`。成功保存后版本加一。 |
+| `POST /api/decrees/:id/confirm` | 用 `draft_id` 和 `draft_revision` 确认已保存版本，返回 Lua 的确认或排队回执。直接附带 `interpretation` 会返回 400。 |
 
-所有 POST 使用 `Content-Type: application/json`。新客户端应发送当前 `session_id` 和唯一 `command_id`。重试时沿用原编号和请求内容，同局保留的成功回执可直接重放；同编号不同内容或过期局号返回 409。重开后重发旧局的重开命令也会返回 409。兼容既有调用时可以省略这两个字段。
+所有 POST 使用 `Content-Type: application/json`。新客户端应发送当前 `session_id` 和唯一 `command_id`。重试时沿用原编号和请求内容，同局保留的成功回执可直接重放；同编号不同内容或过期局号返回 409。重开后重发旧局的重开命令也会返回 409。政令创建、修改、确认强制要求这两个字段。其他既有操作兼容省略字段的调用。
 
 ## 政令解释
 
-HTTP 接受 `goals`、`hard_constraints`、`soft_priorities`、`duration_ticks` 和 `replaces_decree_id`，按内核字典校验。例如，确认草案时可发送以下请求体，并附上本局的命令编号与局号。
+保存草案时，`interpretation` 接受 `scope`、`goals`、`hard_constraints`、`soft_priorities`、`duration_ticks` 和 `replaces_decree_id`，按内核字典校验。`scope.agents` 与 `scope.regions` 取并集，两者都为空表示全国。以下是编辑草案时的字段示例；请求另带本局的 `session_id` 与唯一 `command_id`。
 
 ```json
 {
+  "draft_revision": 1,
   "interpretation": {
+    "scope": {"agents": ["commercial_bank"], "regions": []},
     "goals": ["stabilize_finance"],
     "hard_constraints": [{"type": "forbid_action", "action_type": "loan"}],
     "soft_priorities": {"fiscal_discipline": 0.8},
@@ -37,7 +41,9 @@ HTTP 接受 `goals`、`hard_constraints`、`soft_priorities`、`duration_ticks` 
 }
 ```
 
-`loan`（新增贷款）与 `loan_repayment`（偿还旧债）独立受约束。`produce_invest` 新禁令对已开工项目触发主体复核。玩家手动核对结构化草案，自动自然语言解释尚未接入。Lua 支持的指定地区、未来生效日、任职和中央裁决等能力，部分还需通过独立内核接口操作。
+`loan`（新增贷款）与 `loan_repayment`（偿还旧债）独立受约束。`produce_invest` 新禁令对已开工项目触发主体复核。B 的 `rules-v1` 使用已登记词典和限定中文表达生成草案，玩家核对解释、修正错误或确认警告后保存。`scope_confirmed` 只处理范围提示，其他错误仍需修正，所有条款仍经过 Lua 校验。未来生效日、任职和中央裁决等能力还需通过独立内核接口操作。[政令解释说明](../B_DECREE_PIPELINE.md)
+
+草案修订号 `draft_revision` 从 1 开始，Lua 政令 `version` 在首次确认前为 0。过期的保存或确认请求返回 409，客户端应先重读预览。解释在宿主写入队列外等待；晚到解释不会覆盖新版本，也不会进入重开后的对局。
 
 草案创建、玩家确认、Lua 激活与部门实际执行属于不同阶段。暂停期间确认的政令进入玩家队列，恢复时先处理玩家命令，再复核 AI 队列。政令状态包括 `draft`、`queued`、`active`、`expired`、`repealed`。
 
@@ -47,7 +53,7 @@ HTTP 接受 `goals`、`hard_constraints`、`soft_priorities`、`duration_ticks` 
 
 每主体同时最多一个在途请求，每游戏日最多启动四次，超出频次的唤醒会合并。模型等待按现实时间计算，位于 Lua 写入队列之外。近期记录包括请求、局号、主体、触发原因、游戏日、候选、决策依据及应用状态。判定是否完成交易要看 Lua 的实际回执，如 `queued`、`committed` 或 `rejected`。
 
-浏览器通过 `window.acceptGameState(state)` 或 `game-state-input` 接收外部整局状态，HTTP 与 SSE 回包走同一条校验路径，通过后再发出内部 `game-state` 通知。同局发生多次写入时使用 `snapshot.revision` 区分同日变化，`state_sequence` 表示宿主状态顺序。界面会过滤已退出局号的回复和滞后的同局状态。主体视野和当期报告都可能在同一日变化，缓存应核对局号、日数与修订号。
+浏览器通过 `window.acceptGameState(state)` 或 `game-state-input` 接收外部整局状态，HTTP 与 SSE 回包走同一条校验路径，通过后再发出内部 `game-state` 通知。同局发生多次写入时使用 `snapshot.revision` 区分同日变化，`state_sequence` 表示宿主状态顺序。界面应按局号过滤旧回复，在新状态到达后抛弃滞后的同局状态。主体视野和当期报告都可能在同一日变化，缓存应核对局号、日数与修订号。
 
 ## 事件与报告
 

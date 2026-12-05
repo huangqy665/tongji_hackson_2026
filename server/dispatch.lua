@@ -24,6 +24,7 @@ local commands = {
   step_tick = kernel.step_tick,
   reset = kernel.reset,
   submit_decree = kernel.submit_decree,
+  validate_decree = kernel.validate_decree,
   confirm_decree = kernel.confirm_decree,
   active_decrees = function()
     local view = json.decode(kernel.get_agent_view("central_general_office"))

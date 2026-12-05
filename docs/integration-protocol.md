@@ -64,9 +64,19 @@ Node 创建唯一 Lua worker。Python 决策进程不加载另一份世界、不
 
 ## 政令与政策适配
 
-Lua 原生政令为世界事实：id/version/raw_text/scope/goals/hard_constraints/soft_priorities/effective_tick/expiry_tick。网页目前手工核对结构化解释。B 的可确认草案契约是解释产物，不应把原始草案 version=0 当作已经形成正整数解释版本。
+Lua 原生政令为世界事实：id/version/raw_text/scope/goals/hard_constraints/soft_priorities/effective_tick/expiry_tick。网页先取得 Python 规则解释，再预览或修改，最后按服务端草案版本确认。B 的可确认草案契约是解释产物，不应把原始草案 version=0 当作已经形成正整数解释版本。
 
 contract.native.draft_from_lua() 映射保留主体/地区范围、约束列表、软优先级数值，以及原文/摘要各自含义。Jev 输入至少包含主体可见的结构化政策；不能用固定均衡目标覆盖玩家优先级。无需为了契约统一让网页所有手动操作绕行 Python。
+
+### 政令解释 JSONL
+
+同一 Python worker 另接受 `interpret_decree`：run_id、request_id、timeout_ms、draft_revision、native（含原生 decree）、dictionary（A 注册词典）。响应类型 `decree_interpretation`，带上述关联 ID、status、draft、interpretation、diagnostics 和 interpreter=rules-v1。解释不创建 Lua 世界，不确认政令，不调用 Jev。ready.capabilities 列出 decide、interpret_decree、cancel_run。
+
+status=ok 仅表示形成解释预览；diagnostics 中可能仍含 error。diagnostic 包含 code、level、message、field，约束错误可含 rule_type/action_type。Node 保存结构化内容并再次调用纯 Lua validate_decree；网页以宿主 can_confirm 判断可否签发。
+
+Node 将创建原生草案、保存编辑、最终确认放进唯一队列，Python 解释等待放在队列外。相同创建 command_id 共享解释结果；解释返回时复核 run_id、draft_id 和初始 draft_revision，已手工编辑则保留新版本。
+
+服务端草案版本从 1 开始。保存以当前版本作前提，成功后递增。确认只提交 draft_id 与 draft_revision，加 session_id/command_id；不能携带 interpretation。暂停时冻结确认的解释副本并排入玩家队列，恢复后仍由 Lua 复核。HTTP 细节见 live-api.md 与 ../B_DECREE_PIPELINE.md。
 
 ## 事实事件和运行事件
 

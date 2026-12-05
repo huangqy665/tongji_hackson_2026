@@ -41,16 +41,6 @@ function M.entry(w, e, id)
   if not visible(w, e, id) then return nil end
   local r = {}
   for _, k in ipairs({'id','ledger_id','tick','date','actor','target','type','status','plan_id','proposal_id','reservation_id','approval_ledger_id','parent_event_id','decree_id','decree_version','authority_ref','time_cost'}) do r[k] = e[k] end
-  -- Only the new public event receipts expose these links; retain legacy privacy.
-  if e.visibility == 'public' and e.source and e.cause_event_id and e.effect_id then
-    for _, event in ipairs((w.world_events or {}).feed or {}) do
-      if event.ledger_id == e.id and event.visibility == 'public'
-        and (event.kind == 'grain_storage_loss' or event.kind == 'reserve_delivery_settled') then
-        for _, k in ipairs({'source','cause_event_id','effect_id','request_id'}) do r[k] = copy(e[k]) end
-        break
-      end
-    end
-  end
   r.resource_delta = {}
   local allowed = {}
   local p = Authority.get_visibility_profile(w, id)

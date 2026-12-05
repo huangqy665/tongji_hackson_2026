@@ -1,378 +1,400 @@
-// 政令拟办与政令记录，挂载到 #decreeDock。两步提交：POST /api/decrees，再 POST /api/decrees/:id/confirm。
-(() => {
-  const KEY = 'decreeDock.v1';
-  const LABEL = { boost_industrial_output: '提高工业产出', ensure_food_supply: '保障粮食供应', stabilize_finance: '稳定财政', raise_employment: '促进就业', max_tax_rate: '税率上限', max_fiscal_spend: '财政支出上限', min_food_budget: '粮食预算下限', forbid_action: '禁止动作' };
-  const UNIT = { max_tax_rate: '%', max_fiscal_spend: '预算单位', min_food_budget: '预算单位' };
+// Server-owned, versioned decree drafts. The browser edits previews; only Lua executes decrees.
+(function (global) {
+  'use strict';
+  const KEY = 'decreeDock.v2';
+  const LABEL = {
+    boost_industrial_output: '提高工业产出', ensure_food_supply: '保障粮食供应', stabilize_finance: '稳定财政', raise_employment: '促进就业',
+    max_tax_rate: '税率上限', max_fiscal_spend: '财政支出上限', min_food_budget: '粮食预算下限', forbid_action: '禁止动作',
+    industrial_priority: '工业优先', food_security_priority: '粮食安全', fiscal_discipline: '财政纪律', social_stability: '社会稳定',
+    produce_invest: '生产与投资', resource_transfer: '资源转移', budget_allocation: '预算拨付', contract_org: '跨部门协商',
+    admin_execution: '行政执行', info_report: '信息报告', loan: '新增贷款', loan_repayment: '偿还贷款', plan_review: '项目复核',
+    central_arbitration: '中央裁决', goals: '政策目标', hard_constraints: '硬约束', scope: '适用范围', duration_ticks: '有效期限',
+    soft_priorities: '软优先级', replaces_decree_id: '替换政令'
+  };
   const STATUS = { draft: '草案', queued: '排队待生效', active: '生效中', expired: '已期满', repealed: '已废止' };
-  const DEF = { goal_types: ['boost_industrial_output', 'ensure_food_supply', 'stabilize_finance', 'raise_employment'], hard_constraint_types: ['max_tax_rate', 'max_fiscal_spend', 'min_food_budget', 'forbid_action'], action_types: [] };
-  const CSS = `
-.dd{background:#fbf9f1;border:1px solid #d9d3c0;padding:0 22px;color:#2a2a24;font:14px/1.6 "Songti SC",STSong,SimSun,"Noto Serif CJK SC",serif}.dd *{box-sizing:border-box}
-.dd-h{display:flex;align-items:center;gap:14px;padding:12px 0}.dd-c .dd-h{padding:7px 0}.dd-t{margin:0;font-size:20px;font-weight:700;letter-spacing:.04em}.dd-c .dd-t{font-size:16px}
-.dd-n{font:12px ui-monospace,Consolas,monospace;color:#7a7566}.dd-h .dd-n{margin-left:auto;color:#6b2c2c}
-.dd-ta,.dd-in{background:#f1eee4;border:1px solid #d9d3c0;border-radius:2px;color:inherit;font:inherit;padding:8px 12px}.dd-ta{width:100%;min-height:64px;resize:vertical}.dd-in{width:130px;padding:3px 8px}
-.dd-row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:12px}
-.dd-btn{padding:7px 22px;border:1px solid #9fb09a;background:#e6ebd9;color:#1f4d3d;font:inherit;font-weight:700;cursor:pointer}.dd-btn.p{background:#6b2c2c;border-color:#6b2c2c;color:#fff}
-.dd button:disabled{opacity:.5;cursor:default}.dd-l{margin:14px 0 6px;font-size:12px;font-weight:700;letter-spacing:.2em;color:#6b2c2c}
-.dd-tg{padding:2px 10px;border:1px solid #d9d3c0;background:none;color:#6b2c2c;font-family:inherit;font-size:12px;cursor:pointer}
-.dd-chip{display:inline-flex;align-items:center;gap:6px;margin:0 8px 6px 0;padding:2px 10px;border:1px solid #d9d3c0;cursor:pointer}.dd-chip:has(input:checked){background:#e6ebd9;border-color:#9fb09a;color:#1f4d3d}
-.dd-cr{display:flex;align-items:center;gap:10px;margin-bottom:6px}.dd-cr .dd-chip{width:160px;margin:0}
-.dd-raw{margin:0;padding:8px 12px;border-left:3px solid #b8955a;background:#f6f2e4}.dd-msg{margin:10px 0 0;font-size:13px}.dd-msg.e{color:#a03a2c}.dd-msg.o{color:#1f4d3d}.dd-msg.w{color:#8a6a2c}
-.dd-b{padding-bottom:16px}.dd-li{list-style:none;margin:0;padding:0;max-height:220px;overflow:auto}
-.dd-it{display:grid;grid-template-columns:auto 1fr auto;gap:12px;align-items:baseline;padding:8px 0;border-top:1px solid #e6e1d0}.dd-id{font:12px ui-monospace,Consolas,monospace;color:#7a7566}
-.dd-tx{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.dd-pill{padding:0 8px;font-size:12px;background:#ebe8dc;color:#7a7566;white-space:nowrap}.dd-s-active{background:#dfe8dc;color:#1f4d3d}.dd-s-queued{background:#f1e6cc;color:#8a6a2c}.dd-s-draft,.dd-s-repealed{background:#f0e4df;color:#6b2c2c}`;
-  const key = x => (typeof x === 'string' ? x : x && (x.id || x.type || x.name || x.key));
-  const nm = x => (x && x.label) || window.GameText?.label(key(x), LABEL[key(x)] || '其他事项') || LABEL[key(x)] || '其他事项';
-  const fileNumber = id => window.GameText?.label(id) || ('政令第' + String(id).split('_').at(-1) + '号');
-  const h = (tag, attrs, ...kids) => {
-    const el = document.createElement(tag);
-    for (const [k, v] of Object.entries(attrs || {})) k.startsWith('on') ? el.addEventListener(k.slice(2), v) : v !== false && v != null && el.setAttribute(k, v === true ? '' : v);
-    el.append(...kids.flat().filter(x => x != null && x !== false));
-    return el;
-  };
-  const M = { open: true, text: '', draft: null, dict: null, skip: [], list: [], paused: false, live: false, busy: false, msg: null, sid: null, legacy: false, ready: false, tick: null, reqSeq: 0, _saved: null };
-  try {
-    const raw = JSON.parse(localStorage.getItem(KEY));
-    if (raw && typeof raw === 'object') {
-      if (typeof raw.open === 'boolean') M.open = raw.open;
-      M._saved = raw;
-    }
-  } catch (_) {}
-  const save = () => {
-    if (!M.ready) return;
-    try {
-      if (M.legacy) {
-        localStorage.setItem(KEY, JSON.stringify({ open: M.open }));
-        return;
+  const DEF = { goal_types: ['boost_industrial_output', 'ensure_food_supply', 'stabilize_finance', 'raise_employment'],
+    hard_constraint_types: ['max_tax_rate', 'max_fiscal_spend', 'min_food_budget', 'forbid_action'],
+    soft_priority_types: ['industrial_priority', 'food_security_priority', 'fiscal_discipline', 'social_stability'], action_types: [], agents: [], regions: [] };
+  const array = value => Array.isArray(value) ? value : [];
+  const copy = value => JSON.parse(JSON.stringify(value));
+  const key = value => typeof value === 'string' ? value : value && (value.id || value.type || value.key || value.name);
+  const name = value => (value && typeof value === 'object' && (value.label || value.name)) || LABEL[key(value)] || key(value) || '—';
+  const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
+    ? Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])])) : value;
+
+  function normalizeInterpretation(edit) {
+    const result = { goals: array(edit.goals).slice(), scope: { agents: array(edit.scope?.agents).slice(), regions: array(edit.scope?.regions).slice() },
+      hard_constraints: copy(array(edit.hard_constraints)), soft_priorities: { ...(edit.soft_priorities || {}) } };
+    for (const rule of result.hard_constraints) {
+      if (rule.type === 'forbid_action') {
+        if (typeof rule.action_type !== 'string' || !rule.action_type) throw Error('请为每条“禁止动作”选择具体动作。');
+      } else {
+        if (typeof rule.limit !== 'number' || !Number.isFinite(rule.limit) || rule.limit < 0) throw Error(`${name(rule.type)}须填写非负数值。`);
+        if (rule.type === 'max_tax_rate' && rule.limit > 1) throw Error('税率应介于 0% 和 100%。');
       }
-      if (!M.sid) return;
-      const payload = { sid: M.sid, open: M.open, text: M.text, draft: M.draft, dict: M.dict, skip: M.skip };
-      localStorage.setItem(KEY, JSON.stringify(payload));
-    } catch (_) {}
-  };
-  const pick = k => (M.dict && Array.isArray(M.dict[k]) && M.dict[k].length ? M.dict[k] : DEF[k]);
-  const say = (k, s) => { M.msg = { k, s }; };
-  const bad = s => { say('e', s); drawForm(); };
-  const root = h('section', { class: 'dd' }), head = h('div', { class: 'dd-h' }), form = h('div'), recs = h('div'), body = h('div', { class: 'dd-b' }, form, recs);
-  const screenActions = h('div', {class:'dd-screen-actions'});
-  root.append(head, body, screenActions);
-  const post = async (path, body) => {
-    const gen = M.reqSeq;
-    const snapSid = M.sid, snapLegacy = M.legacy, snapTick = M.tick, snapId = M.draft && M.draft.id, snapRaw = M.draft && M.draft.raw_text;
-    const checkStale = () => {
-      const stale = gen !== M.reqSeq
-        || M.sid !== snapSid
-        || M.legacy !== snapLegacy
-        || (typeof snapTick === 'number' && typeof M.tick === 'number' && M.tick < snapTick)
-        || (snapId != null && M.draft && String(M.draft.id) === String(snapId) && M.draft.raw_text !== snapRaw);
-      if (stale) throw Object.assign(new Error('stale'), { stale: true });
+    }
+    for (const [priority, value] of Object.entries(result.soft_priorities)) {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) throw Error(`${name(priority)}的权重应介于 0 和 1。`);
+    }
+    if (!result.goals.length && !result.hard_constraints.length && !Object.values(result.soft_priorities).some(value => value > 0)) {
+      throw Error('请至少设置一个政策目标、一条有效硬约束或一个大于 0 的软优先级。');
+    }
+    if (edit.duration_ticks !== '' && edit.duration_ticks !== null && edit.duration_ticks !== undefined) {
+      const days = Number(edit.duration_ticks);
+      if (!Number.isSafeInteger(days) || days < 1) throw Error('有效期限须为正整数游戏日，或留空。');
+      result.duration_ticks = days;
+    }
+    if (edit.replaces_decree_id) result.replaces_decree_id = edit.replaces_decree_id;
+    return result;
+  }
+
+  function createDecreeController({ fetch: request = global.fetch.bind(global), storage,
+    uuid = () => global.crypto?.randomUUID?.() || `decree-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    onChange = () => {}, onRefresh = () => {} } = {}) {
+    if (!storage) { try { storage = global.localStorage; } catch (_) {} }
+    const M = { ready: false, sid: null, tick: null, paused: false, open: true, text: '', list: [], dict: null,
+      selectedId: null, envelope: null, edit: null, dirty: false, acknowledge: false, scopeConfirmed: false, remoteChanged: false,
+      busy: false, loading: false, message: null, retry: null, formEpoch: 0 };
+    let epoch = 0, serial = 0, saved = null;
+    try { saved = JSON.parse(storage?.getItem(KEY) || storage?.getItem('decreeDock.v1') || 'null'); if (typeof saved?.open === 'boolean') M.open = saved.open; } catch (_) {}
+    const persist = () => {
+      if (!M.ready || !M.sid) return;
+      try { storage?.setItem(KEY, JSON.stringify({ sid: M.sid, open: M.open, text: M.text, selectedId: M.selectedId })); } catch (_) {}
     };
-    const mConfirm = M.legacy && typeof path === 'string' && path.match(/^\/api\/decrees\/([^/]+)\/confirm$/);
-    if (mConfirm) {
-      const targetId = decodeURIComponent(mConfirm[1]);
-      const sr = await fetch('/api/state');
-      const st = await sr.json().catch(() => ({}));
-      const arr = Array.isArray(st && st.decrees) ? st.decrees : [];
-      const cur = arr.find(d => String(d.id) === String(targetId));
-      if (!cur || cur.status !== 'draft' || cur.raw_text !== snapRaw) {
-        throw Object.assign(new Error('草案状态或原文已变化，请重新核对后再签发。'), { status: 409 });
+    const notify = () => { persist(); onChange(copy(M)); };
+    const say = (kind, text) => { M.message = { kind, text }; };
+    const token = () => ({ epoch, serial: ++serial, sid: M.sid });
+    const current = t => t.epoch === epoch && t.serial === serial && t.sid === M.sid;
+    const guard = t => { if (!current(t)) throw Object.assign(Error('stale'), { stale: true }); };
+    const draftStatus = () => M.envelope?.status || M.list.find(d => String(d.id) === M.selectedId)?.status || 'draft';
+    const editable = () => M.ready && !!M.envelope && draftStatus() === 'draft';
+    const controls = () => ({ canSave: editable() && !M.busy && M.dirty,
+      canConfirm: editable() && !M.busy && !M.dirty && !M.remoteChanged && M.envelope.can_confirm === true
+        && M.envelope.draft.interpretation_status === 'ready' && !array(M.envelope.diagnostics).some(d => d.level === 'error'),
+      canRetry: !M.busy && !!M.retry && M.retry.sid === M.sid });
+
+    function installEnvelope(envelope, expectedId) {
+      const draft = envelope?.draft;
+      if (!draft || typeof draft.draft_id !== 'string' || !Number.isSafeInteger(draft.draft_revision) || draft.draft_revision < 1 || !envelope.interpretation) {
+        throw Error('服务未返回有效的草案版本，请检查草案接口。');
       }
-      checkStale();
+      if (draft.run_id !== M.sid) throw Object.assign(Error('对局已经变更，正在重新同步。'), { staleRun: true });
+      if (expectedId && draft.draft_id !== expectedId) throw Error('草案响应编号与所选草案不一致。');
+      M.envelope = copy(envelope); M.selectedId = draft.draft_id;
+      M.edit = copy(envelope.interpretation);
+      M.edit.goals = array(M.edit.goals); M.edit.hard_constraints = array(M.edit.hard_constraints);
+      M.edit.scope = { agents: array(M.edit.scope?.agents), regions: array(M.edit.scope?.regions) };
+      M.edit.soft_priorities = M.edit.soft_priorities || {};
+      M.dict = envelope.registered_dictionary || M.dict;
+      M.acknowledge = envelope.acknowledged === true; M.scopeConfirmed = false; M.dirty = false; M.remoteChanged = false; M.formEpoch++;
     }
-    const basePayload = (!M.legacy && M.sid && body && typeof body === 'object' && !Object.prototype.hasOwnProperty.call(body, 'session_id'))
-      ? { ...body, session_id: M.sid }
-      : body;
-    const payload = { ...basePayload, command_id: globalThis.crypto?.randomUUID?.() || `decree-${Date.now()}-${Math.random().toString(36).slice(2)}` };
-    const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-    const j = await r.json().catch(() => ({}));
-    checkStale();
-    if (!r.ok || j.ok === false) {
-      const reason = String(j.error || j.reason || j.message || '办理失败，请重试');
-      throw Object.assign(new Error(window.GameText?.narrative(reason) || reason), { status: r.status });
-    }
-    return j;
-  };
-  const call = async fn => {
-    if (M.busy) return;
-    const token = ++M.reqSeq;
-    const snap = {
-      sid: M.sid,
-      legacy: M.legacy,
-      tick: M.tick,
-      draftId: M.draft && M.draft.id,
-      draftRaw: M.draft && M.draft.raw_text,
-    };
-    const stillMine = () =>
-      token === M.reqSeq
-      && M.sid === snap.sid
-      && M.legacy === snap.legacy
-      && !(typeof snap.tick === 'number' && typeof M.tick === 'number' && M.tick < snap.tick)
-      && !(snap.draftId != null && M.draft && String(M.draft.id) === String(snap.draftId) && M.draft.raw_text !== snap.draftRaw);
 
-    M.busy = true; M.msg = null; drawForm();
-    try {
-      await fn();
-      if (!stillMine()) return;
-      M.busy = false; save(); draw(true);
-      window.dispatchEvent(new CustomEvent('game-refresh'));
-    } catch (e) {
-      if (!stillMine() || (e && e.stale)) {
-        if (token === M.reqSeq && M.busy) {
-          M.busy = false;
-          draw(true);
-        }
-        return;
-      }
-      if (e && e.status === 404) M.draft = null;
-      say('e', (e && e.status === 404) ? '草案已不存在，请重新拟办。' : e instanceof TypeError ? '网络中断，请重试。' : (e && e.message) || '请求失败');
-      M.busy = false; save(); draw(true);
-      window.dispatchEvent(new CustomEvent('game-refresh'));
+    async function read(path, options, t) {
+      const response = await request(path, { cache: 'no-store', ...options });
+      let data;
+      try { data = await response.json(); } catch (_) { throw Error('服务器响应无法读取，可重试同一请求。'); }
+      guard(t);
+      if (!response.ok || data.ok === false) throw Object.assign(Error(String(data.error?.message || data.error || data.reason || data.message || `请求失败（HTTP ${response.status}）`)), { status: response.status });
+      if (data.session_id && data.session_id !== t.sid) throw Object.assign(Error('对局已经变更，正在重新同步。'), { staleRun: true });
+      return data;
     }
-  };
-  const create = () => {
-    const text = M.text.trim();
-    if (!text) return bad('请先输入政令原文。');
-    call(async () => {
-      const { decree, registered_dictionary: dict } = await post('/api/decrees', { text });
-      M.draft = { id: decree.id, raw_text: decree.raw_text || text, goals: [], cons: {}, days: 90, seen: false };
-      M.dict = dict || M.dict; M.text = '';
-      say('o', `${fileNumber(decree.id)}已拟定，请核对目标与限制。`);
-    });
-  };
-  const submit = () => {
-    const d = M.draft, hc = [], days = parseInt(d.days, 10);
-    if (!d.goals.length) return bad('请至少选择一个目标。');
-    if (!(days > 0)) return bad('期限须为正整数（游戏日）。');
-    for (const [k, s] of Object.entries(d.cons)) {
-      if (!s.on) continue;
-      const v = parseFloat(s.v), pct = k === 'max_tax_rate';
-      if (k === 'forbid_action') { if (!s.v) return bad('请为“禁止动作”选择动作。'); hc.push({ type: k, action_type: s.v }); }
-      else if (!(v >= 0) || (pct && v > 100)) return bad(`“${nm(k)}”的数值无效${pct ? '（应为 0～100）' : ''}。`);
-      else hc.push({ type: k, limit: pct ? v / 100 : v });
+
+    async function fetchLatest(id, t) {
+      const envelope = await read(`/api/decrees/${encodeURIComponent(id)}/draft`, undefined, t);
+      guard(t); installEnvelope(envelope, id);
     }
-    call(async () => {
-      const r = await post(`/api/decrees/${encodeURIComponent(d.id)}/confirm`, { interpretation: { goals: d.goals, hard_constraints: hc, duration_ticks: days } });
-      M.draft = null; M.skip.push(String(d.id));
-      say('o', r.queued ? `${fileNumber(d.id)}已排队，恢复运行后生效。` : `${fileNumber(d.id)}已生效${r.decree_version ? `，版本 ${r.decree_version}` : ''}。`);
-    });
-  };
-  const inScreen = () => Boolean(root.closest('#decree-screen-slot'));
-  const drawCompose = () => {
-    const text = h('textarea', { class: 'dd-ta', 'aria-label':'政令原文', placeholder: '写下你要下达的政令…', oninput: e => { M.text = e.target.value; save(); } }, M.text);
-    const generate = h('button', { class: 'dd-btn', type: 'button', disabled: M.busy, onclick: create }, '生成政令草案 ↗');
-    if (inScreen()) return [text, h('div', {class:'dd-act-bar'}, h('span', {}, '下一步核对目标、期限及约束'), generate)];
-    return [text, h('div', { class: 'dd-row' }, h('span', { class: 'dd-n' }, '拟稿后核对政策解释，再予签发。'), generate)];
-  };
-  const drawDraft = d => {
-    const chk = (on, fn) => h('input', { type: 'checkbox', checked: on, onchange: e => { fn(e.target.checked); save(); } });
-    const days = h('input', { class: 'dd-in', 'aria-label':'政令有效天数', type: 'number', min: 1, step: 1, value: d.days, oninput: e => { d.days = e.target.value; save(); } });
-    const acts = pick('action_types');
-    const goals = pick('goal_types').map(g => h('label', { class: 'dd-chip' }, chk(d.goals.includes(key(g)), on => { d.goals = d.goals.filter(x => x !== key(g)).concat(on ? [key(g)] : []); }), nm(g)));
-    const constraints = pick('hard_constraint_types').map(c => {
-        const k = key(c), s = d.cons[k] || (d.cons[k] = { on: false, v: '' }), set = e => { s.v = e.target.value; save(); };
-        const field = k === 'forbid_action'
-          ? h('select', { class: 'dd-in', 'aria-label':'选择禁止的行动', onchange: set }, h('option', { value: '' }, acts.length ? '选择行动' : '暂无登记行动'), ...acts.map(a => h('option', { value: key(a), selected: s.v === key(a) }, nm(a))))
-          : h('input', { class: 'dd-in', 'aria-label':nm(c), type: 'number', min: 0, step: 'any', value: s.v, oninput: set });
-        return h('div', { class: 'dd-cr' }, h('label', { class: 'dd-chip' }, chk(s.on, on => { s.on = on; }), nm(c)), field, h('span', { class: 'dd-n' }, UNIT[k] || ''));
-      });
-    const screen = inScreen();
-    const presets = (screen ? [20,30,90,180,360] : [30,90,180,360]).map(n => h('button', {class:'dd-tg',type:'button',onclick:()=>{d.days=days.value=n;save();}}, n));
-    const newDraft = h('button', {class:'dd-tg',type:'button',disabled:M.busy,onclick:()=>{M.skip.push(String(d.id));M.draft=null;save();draw(true);}}, '另拟新稿');
-    const sign = h('button', {class:'dd-btn p',type:'button',disabled:M.busy,onclick:submit},M.paused ? '确认并排队　→' : '确认签发　→');
-    const raw = h('p', {class:'dd-raw'}, d.raw_text);
-    if (screen) {
-      const box = (title,...fields) => h('div',{class:'dd-blk'},h('div',{class:'dd-lbl'},title),...fields);
-      const spacious = matchMedia('(min-width:800px) and (min-height:520px)').matches;
-      const settings = h('details',{class:'dd-sec dd-limits',open:spacious||Object.values(d.cons).some(c=>c.on)},h('summary',{},'附加约束（可选）'),h('div',{class:'dd-crs'},constraints));
-      return [
-        h('div',{class:'dd-form-grid'},
-          h('div',{class:'dd-col'},
-            box('政令目标（至少一项）',h('div',{class:'dd-chips'},goals)),
-            box('有效期限（天）',h('div',{class:'dd-days-row'},days,...presets))),
-          h('div',{class:'dd-col'},h('details',{class:'dd-sec',open:spacious},h('summary',{},'政令原文'),raw),settings)),
-        h('div',{class:'dd-act-bar'},h('span',{},M.paused?'恢复走时后生效':'签发后生效'),h('div',{class:'dd-act-btns'},newDraft,sign))
-      ];
+
+    async function loadDraft(id) {
+      if (!M.ready || !M.sid) return;
+      const t = token();
+      if (M.envelope?.draft.draft_id !== String(id)) { M.envelope = null; M.edit = null; M.dirty = false; M.formEpoch++; }
+      M.selectedId = String(id); M.retry = null; M.busy = true; M.loading = true; M.message = null; notify();
+      try { await fetchLatest(String(id), t); }
+      catch (error) {
+        if (!current(t)) return;
+        if (error.staleRun) { M.ready = false; onRefresh(); }
+        if (error.status === 404) { M.selectedId = null; M.envelope = null; M.edit = null; M.formEpoch++; }
+        say('error', error.status === 404 ? '该草案已不存在，请重新拟办。' : error.message);
+      } finally { if (current(t)) { M.busy = false; M.loading = false; notify(); } }
     }
-    raw.prepend(fileNumber(d.id)+'　');
-    return [raw,h('div',{class:'dd-l'},'目标（可多选）'),...goals,h('div',{class:'dd-l'},'硬约束（可不选）'),...constraints,h('div',{class:'dd-l'},'期限（游戏日）'),h('div',{class:'dd-cr'},days,...presets),h('div',{class:'dd-row'},newDraft,sign),
-      M.paused&&h('p',{class:'dd-msg w'},'模拟已暂停：确认后的政令先排队，恢复运行后生效。')];
-  };
-  const drawForm = () => {
-    const fields = M.draft ? drawDraft(M.draft) : drawCompose();
-    screenActions.replaceChildren();
-    if (inScreen()) screenActions.append(fields.pop());
-    const notice = M.msg && h('p',{class:'dd-msg '+M.msg.k,role:M.msg.k==='e'?'alert':'status'},M.msg.s);
-    if (notice && (!M.draft || !inScreen() || M.msg.k!=='o')) {
-      if (inScreen()) fields.unshift(notice); else fields.push(notice);
+
+    function operation(kind, path, body) {
+      const signature = JSON.stringify(canonical({ sid: M.sid, kind, path, body }));
+      return M.retry?.signature === signature ? M.retry
+        : { kind, path, body: copy(body), signature, sid: M.sid, commandId: uuid(), draftId: M.selectedId };
     }
-    form.replaceChildren(...fields.filter(Boolean));
-  };
-  const drawRecs = () => {const recordList = M.list.length
-    ? h('ul', { class: 'dd-li' }, ...[...M.list].reverse().map(d => h('li', { class: 'dd-it' }, h('span', { class: 'dd-id' }, fileNumber(d.id)), h('span', { class: 'dd-tx', title: d.raw_text }, d.raw_text),
-      h('span', { class: 'dd-pill dd-s-' + d.status }, (STATUS[d.status] || '办理中') + (d.status !== 'draft' && d.version ? ` · 第${d.version}版` : '') + (d.error ? ' · '+(window.GameText?.narrative(d.error) || d.error) : '')))))
-    : h('p', { class: 'dd-n' }, '尚无政令记录。');
-    const open = Boolean(recs.querySelector('details[open]'));
-    recs.replaceChildren(...(inScreen() ? [h('details',{class:'dd-sec dd-history',open},h('summary',{},'政令记录 · '+M.list.length),recordList)] : [h('div',{class:'dd-l'},'政令记录'),recordList]));
-  };
-  const drawHead = () => {
-    const cnt = s => M.list.filter(d => d.status === s).length;
-    head.replaceChildren(h('h3', { class: 'dd-t' }, '政令拟办'),
-      h('span', { class: 'dd-n' }, `本期生效 ${String(cnt('active')).padStart(2, '0')}${cnt('queued') ? ` · 排队 ${cnt('queued')}` : ''}${M.draft ? ` · 待签 ${fileNumber(M.draft.id)}` : ''}`),
-      h('button', { class: 'dd-tg', type: 'button', onclick: () => { M.open = !M.open; save(); draw(); } }, M.open ? '收起' : '展开'));
-  };
-  const sigs = {}, part = (id, v, fn) => { const x = JSON.stringify(v); if (sigs[id] !== x) { sigs[id] = x; fn(); } };
-  const draw = force => {
-    const a = document.activeElement, typing = form.contains(a) && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && a.type === 'number'));
-    if (force) for (const k in sigs) delete sigs[k];
-    root.classList.toggle('dd-c', !M.open); body.hidden = !M.open; screenActions.hidden = !M.open;
-    if (!M.ready) {
-      part('h', [M.open, 'loading'], () => head.replaceChildren(
-        h('h3', { class: 'dd-t' }, '政令拟办'),
-        h('span', { class: 'dd-n' }, '同步中'),
-        h('button', { class: 'dd-tg', type: 'button', onclick: () => { M.open = !M.open; draw(); } }, M.open ? '收起' : '展开')
-      ));
-      part('f', ['loading'], () => form.replaceChildren(h('p', { class: 'dd-n' }, '正在同步对局状态，请稍候…')));
-      part('r', ['loading'], () => recs.replaceChildren(h('div', { class: 'dd-l' }, '政令记录'), h('p', { class: 'dd-n' }, '正在加载政令记录…')));
-      return;
-    }
-    part('h', [M.open, M.sid, M.draft && M.draft.id, M.list.map(d => d.status)], drawHead);
-    const fSig = [M.sid, M.legacy, M.draft && M.draft.id, M.draft && M.draft.raw_text, M.paused, M.busy, M.msg && M.msg.k, M.msg && M.msg.s, ['goal_types', 'hard_constraint_types', 'action_types'].map(pick)];
-    if (force || !typing) part('f', fSig, drawForm);
-    part('r', [M.sid, M.list.map(d => [d.id, d.status, d.version, d.raw_text])], drawRecs);
-  };
-  const onState = ev => {
-    const s = ev && ev.detail;
-    if (!s || typeof s !== 'object') return;
-    if (!s.snapshot || !Number.isInteger(s.snapshot.tick) || !Array.isArray(s.decrees)) return;
 
-    const hasSid = Object.prototype.hasOwnProperty.call(s, 'session_id') && s.session_id != null && String(s.session_id) !== '';
-    const nextSid = hasSid ? String(s.session_id) : null;
-    const decrees = s.decrees;
-    const nextTick = s.snapshot.tick;
-    let forceDraw = false;
-
-    const switched = (hasSid && M.sid != null && M.sid !== nextSid)
-      || (!hasSid && M.sid != null)
-      || (hasSid && M.ready && M.legacy)
-      || (typeof M.tick === 'number' && nextTick < M.tick);
-
-    if (switched) {
-      M.draft = null;
-      M.skip = [];
-      M.text = '';
-      M.dict = null;
-      M.msg = null;
-      M.busy = false;
-      M.reqSeq++;
-      forceDraw = true;
-    }
-    M.tick = nextTick;
-
-    if (hasSid) {
-      const saved = M._saved;
-      M._saved = null;
-      if ((!M.ready || M.legacy) && saved && typeof saved === 'object') {
-        const sameSavedSid = saved.sid != null && String(saved.sid) === nextSid;
-        const isLegacySaved = !saved.sid;
-        const sd = saved.draft && typeof saved.draft === 'object' ? saved.draft : null;
-
-        if (sameSavedSid) {
-          if (typeof saved.text === 'string' && !M.text) M.text = saved.text;
-          M.skip = Array.isArray(saved.skip) ? saved.skip.map(String) : [];
-        } else {
-          M.skip = [];
-        }
-
-        if ((sameSavedSid || isLegacySaved) && sd && sd.id != null) {
-          const hit = decrees.find(d => d.status === 'draft' && String(d.id) === String(sd.id) && d.raw_text === sd.raw_text);
-          if (hit) {
-            M.draft = {
-              id: hit.id,
-              raw_text: hit.raw_text,
-              goals: Array.isArray(sd.goals) ? sd.goals : [],
-              cons: (sd.cons && typeof sd.cons === 'object') ? sd.cons : {},
-              days: sd.days || 90,
-              seen: true,
-            };
+    async function run(op) {
+      if (!M.ready || M.busy || op.sid !== M.sid) return;
+      const t = token(); M.busy = true; M.message = null; M.retry = null; notify();
+      try {
+        const reply = await read(op.path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...op.body, session_id: op.sid, command_id: op.commandId }) }, t);
+        guard(t);
+        if (op.kind === 'confirm') {
+          if (M.envelope && M.selectedId === op.draftId) {
+            M.envelope.status = reply.queued ? 'queued' : 'active'; M.envelope.can_confirm = false;
           }
-        } else if (!sameSavedSid) {
-          M.draft = null;
-        }
-      }
-      M.sid = nextSid;
-      M.legacy = false;
-      M.ready = true;
-    } else {
-      M.sid = null;
-      M._saved = null;
-      M.legacy = true;
-      M.ready = true;
-    }
-
-    M.list = decrees;
-    M.paused = !!s.snapshot.paused;
-    if (s.registered_dictionary && typeof s.registered_dictionary === 'object') {
-      M.dict = s.registered_dictionary;
-    }
-
-    const ds = M.list.filter(d => d.status === 'draft');
-    M.skip = M.skip.filter(id => ds.some(d => String(d.id) === String(id)));
-
-    if (M.draft) {
-      const cur = M.list.find(d => String(d.id) === String(M.draft.id));
-      if (cur) {
-        if (cur.raw_text !== M.draft.raw_text) {
-          M.busy = false;
-          M.reqSeq++;
-          M.draft = null;
-          forceDraw = true;
-        } else if (cur.status === 'draft') {
-          M.draft.raw_text = cur.raw_text;
-          M.draft.seen = true;
+          say('success', reply.queued ? '政令已排队，恢复运行后由内核确认生效。' : `政令已生效${reply.decree_version ? `，政令版本 ${reply.decree_version}` : ''}。`);
         } else {
-          M.draft = null;
-          forceDraw = true;
+          installEnvelope(reply, op.kind === 'save' ? op.draftId : undefined);
+          if (op.kind === 'create') M.text = '';
+          say('success', op.kind === 'create' ? '已生成结构化预览，请核对解释、范围与诊断。' : `已保存草案 v${M.envelope.draft.draft_revision}，请按该版本确认。`);
         }
-      } else if (M.draft.seen || !M.live) {
-        M.draft = null;
-        forceDraw = true;
+        onRefresh();
+      } catch (error) {
+        if (!current(t)) return;
+        if (error.status === 409) {
+          M.remoteChanged = true;
+          say('error', '草案版本或状态发生冲突，正在读取服务器最新版本；未覆盖服务器内容。');
+          notify(); onRefresh();
+          if (op.draftId) {
+            try {
+              await fetchLatest(op.draftId, t);
+              say('error', `版本冲突：已载入服务器草案 v${M.envelope.draft.draft_revision}，请重新核对。旧编辑未提交。`);
+            } catch (reloadError) {
+              if (!current(t)) return;
+              if (reloadError.staleRun) M.ready = false;
+              say('error', `版本冲突，最新草案读取失败：${reloadError.message}`);
+            }
+          }
+        } else if (error.staleRun) {
+          M.ready = false; say('error', error.message); onRefresh();
+        } else {
+          M.retry = op;
+          say('error', `${error.message} 可重试同一请求；修改内容或换稿将创建新请求。`);
+        }
+      } finally { if (current(t)) { M.busy = false; notify(); } }
+    }
+
+    const controller = {
+      getState: () => copy(M), controls,
+      setOpen(value) { M.open = !!value; notify(); },
+      setText(value) { if (M.busy) return; M.text = value; M.retry = null; notify(); },
+      compose() { if (M.busy) return; serial++; M.selectedId = null; M.envelope = null; M.edit = null; M.dirty = false; M.scopeConfirmed = false; M.retry = null; M.message = null; M.formEpoch++; notify(); },
+      loadDraft,
+      edit(change, structural = false) {
+        if (!editable() || M.busy) return;
+        const next = copy(M.edit); if (typeof change === 'function') change(next); else Object.assign(next, copy(change));
+        M.edit = next; M.dirty = true; M.retry = null; M.message = null; if (structural) M.formEpoch++; notify();
+      },
+      acknowledge(value) { if (!editable() || M.busy) return; M.acknowledge = !!value; M.dirty = true; M.retry = null; notify(); },
+      confirmScope(value) { if (!editable() || M.busy) return; M.scopeConfirmed = !!value; M.dirty = true; M.retry = null; notify(); },
+      create() {
+        if (!M.text.trim()) { say('error', '请先输入政令原文。'); notify(); return Promise.resolve(); }
+        return run(operation('create', '/api/decrees', { text: M.text.trim() }));
+      },
+      saveDraft() {
+        if (!controls().canSave) return Promise.resolve();
+        let interpretation;
+        try { interpretation = normalizeInterpretation(M.edit); }
+        catch (error) { say('error', error.message); notify(); return Promise.resolve(); }
+        return run(operation('save', `/api/decrees/${encodeURIComponent(M.selectedId)}/draft`, {
+          draft_revision: M.envelope.draft.draft_revision, interpretation, acknowledge_warnings: M.acknowledge,
+          ...(M.scopeConfirmed ? { scope_confirmed: true } : {}) }));
+      },
+      confirm() {
+        if (!controls().canConfirm) { say('error', M.dirty ? '修改尚未保存，请先保存新草案版本。' : '该草案暂不能确认，请核对并修正诊断。'); notify(); return Promise.resolve(); }
+        return run(operation('confirm', `/api/decrees/${encodeURIComponent(M.selectedId)}/confirm`, {
+          draft_id: M.selectedId, draft_revision: M.envelope.draft.draft_revision }));
+      },
+      retry() { return controls().canRetry ? run(M.retry) : Promise.resolve(); },
+      receiveState(state) {
+        if (!state?.snapshot || !Number.isInteger(state.snapshot.tick) || !Array.isArray(state.decrees)) return;
+        const sid = state.session_id ? String(state.session_id) : null;
+        if (!sid) { M.ready = false; say('error', '服务器未提供对局编号，草案操作暂不可用。'); notify(); return; }
+        if (M.sid && M.sid !== sid) {
+          epoch++; serial++; M.text = ''; M.selectedId = null; M.envelope = null; M.edit = null; M.dict = null;
+          M.busy = false; M.loading = false; M.dirty = false; M.scopeConfirmed = false; M.retry = null; M.remoteChanged = false; M.message = null; M.formEpoch++;
+        }
+        M.sid = sid; M.ready = true; M.tick = state.snapshot.tick; M.paused = !!state.snapshot.paused;
+        M.list = copy(state.decrees); M.dict = state.registered_dictionary || M.dict;
+        const selected = M.list.find(d => String(d.id) === M.selectedId);
+        if (selected && M.envelope) {
+          if (selected.status !== 'draft') { M.envelope.status = selected.status; M.envelope.can_confirm = false; }
+          else if (M.envelope.status !== 'draft') { M.envelope.status = 'draft'; M.envelope.can_confirm = false; M.remoteChanged = true; }
+          if (Number.isInteger(selected.draft_revision) && selected.draft_revision > M.envelope.draft.draft_revision) M.remoteChanged = true;
+        }
+        let restoreId;
+        if (saved) {
+          if (String(saved.sid || '') === sid) {
+            if (typeof saved.text === 'string') { M.text = saved.text; M.formEpoch++; }
+            const id = saved.selectedId ?? saved.draft?.id;
+            if (id && M.list.some(d => String(d.id) === String(id))) restoreId = String(id);
+          }
+          saved = null;
+        }
+        notify();
+        if (restoreId) return loadDraft(restoreId); // Persisted interpretations and revisions are never trusted.
       }
-    }
+    };
+    return controller;
+  }
 
-    const next = M.draft ? null : ds.filter(d => !M.skip.includes(String(d.id))).pop();
-    if (next) {
-      M.draft = { id: next.id, raw_text: next.raw_text, goals: [], cons: {}, days: 90, seen: true };
-      forceDraw = true;
-    }
+  const CSS = `
+.dd{background:#fbf9f1;border:1px solid #d9d3c0;padding:16px 20px;color:#2a2a24;font:14px/1.6 "PingFang SC","Microsoft YaHei",system-ui,sans-serif}.dd *{box-sizing:border-box}.dd h3,.dd h4{margin:0 0 8px}.dd-h,.dd-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.dd-h{justify-content:space-between;margin-bottom:12px}.dd-n{font-size:12px;color:#7a7566}.dd textarea,.dd input,.dd select,.dd button{font:inherit}.dd-ta,.dd-in,.dd select{background:#f1eee4;border:1px solid #d9d3c0;border-radius:3px;padding:6px 9px;color:inherit}.dd-ta{width:100%;min-height:90px;resize:vertical}.dd-in{max-width:180px;width:100%}.dd button{cursor:pointer}.dd button:disabled{opacity:.5;cursor:default}.dd-btn{padding:7px 15px;border:1px solid #9fb09a;background:#e6ebd9;color:#1f4d3d;font-weight:700}.dd-btn.primary{background:#6b2c2c;color:#fff;border-color:#6b2c2c}.dd-small{padding:3px 8px;background:transparent;border:1px solid #d9d3c0;color:#6b2c2c}.dd-section{margin:14px 0}.dd-chip{display:inline-flex;align-items:center;gap:6px;margin:0 8px 7px 0;padding:3px 8px;border:1px solid #d9d3c0}.dd-chip:has(input:checked){background:#e6ebd9;border-color:#9fb09a}.dd-fieldset{margin:0;padding:0;border:0;min-width:0}.dd-rule,.dd-priority{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0;padding:8px;border:1px solid #e6e1d0}.dd-rule select{max-width:100%}.dd-scope{max-height:240px;overflow:auto;padding:8px 0}.dd details>summary{cursor:pointer;font-weight:700}.dd-raw{padding:9px 12px;border-left:3px solid #b8955a;background:#f6f2e4;white-space:pre-wrap;overflow-wrap:anywhere}.dd-diagnostics{padding:10px 12px;background:#fff2d6;border:1px solid #d6bd85}.dd-diagnostics ul{margin:5px 0;padding-left:22px}.dd-error{color:#a03a2c}.dd-msg{margin:10px 0;padding:8px 10px;background:#eee9dd;white-space:pre-wrap}.dd-msg.error{color:#a03a2c}.dd-msg.success{color:#1f4d3d}.dd-msg.warning{color:#8a6a2c}.dd-status{padding:8px 0;font-weight:700}.dd-list{list-style:none;padding:0;margin:6px 0;max-height:270px;overflow:auto}.dd-record{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-top:1px solid #e6e1d0}.dd-record button{flex:1;text-align:left;background:transparent;border:0;color:#6b2c2c;padding:0;overflow-wrap:anywhere}.dd-pill{font-size:12px;background:#ebe8dc;padding:1px 7px;white-space:nowrap}.dd-inline{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.dd-footer{border-top:1px solid #d9d3c0;margin-top:12px;padding-top:12px}@media(max-width:520px){.dd{padding:12px}.dd-rule{align-items:flex-start}.dd-rule select{width:100%}.dd-actions .dd-btn{flex:1}}
+`;
 
-    M.live = true;
-    save();
-    draw(forceDraw);
-  };
-  const start = () => {
+  function mount(document) {
     const dock = document.getElementById('decreeDock'); if (!dock) return;
-    document.head.append(h('style', {}, CSS));
-    dock.replaceChildren(root);
-    window.addEventListener('game-state', onState);
-    draw(true);
-    window.dispatchEvent(new CustomEvent('game-refresh'));
-  };
-  window.GameDecrees = {
-    select(id) {
-      if (M.busy) return;
-      M.open = true;
-      const d = M.list.find(x => x.id === id && x.status === 'draft');
-      if (d && d.id !== M.draft?.id) {
-        M.draft = {id:d.id, raw_text:d.raw_text, goals:[], cons:{}, days:90, seen:true};
-        M.skip = M.skip.filter(x=>x!==id);
-        M.msg = null;
-      } else if (id === '' && M.draft) {
-        M.skip = M.list.filter(x=>x.status==='draft').map(x=>String(x.id));
-        M.draft = null;
-        M.msg = null;
+    const h = (tag, attrs, ...children) => {
+      const element = document.createElement(tag);
+      for (const [k, value] of Object.entries(attrs || {})) {
+        if (k.startsWith('on')) element.addEventListener(k.slice(2), value);
+        else if (value !== false && value !== null && value !== undefined) element.setAttribute(k, value === true ? '' : value);
       }
-      save(); draw(true);
+      element.append(...children.flat().filter(value => value !== null && value !== undefined && value !== false));
+      return element;
+    };
+    document.head.append(h('style', {}, CSS));
+    const title = h('h3', {}, '政令拟办'), headerInfo = h('span', { class: 'dd-n' }), toggle = h('button', { type: 'button', class: 'dd-small' });
+    const form = h('div'), messages = h('div', { role: 'status' }), actions = h('div', { class: 'dd-actions dd-screen-actions' });
+    const savedStatus = h('div', { class: 'dd-status' }), records = h('div', { class: 'dd-footer' });
+    const archive = h('details', { class: 'dd-history' }, h('summary', {}, '政令记录'), records);
+    const body = h('div', { class: 'dd-b' }, form, savedStatus, messages, archive);
+    const root = h('section', { class: 'dd' }, h('div', { class: 'dd-h' }, title, headerInfo, toggle), body, actions);
+    dock.replaceChildren(root);
+    let renderedEpoch = -1, recordsSignature = '', fieldset, createButton, scopeSummaries = {};
+    const refresh = () => global.dispatchEvent(new CustomEvent('game-refresh'));
+    const controller = createDecreeController({ onChange: render, onRefresh: refresh });
+    global.GameDecrees = {
+      select(id) {
+        const s = controller.getState() || {};
+        controller.setOpen(true);
+        if (id === undefined || id === null || id === '') return;
+        const target = String(id);
+        const same = s.selectedId !== undefined && s.selectedId !== null && String(s.selectedId) === target;
+        if (!same || !s.envelope) controller.loadDraft(target);
+      }
+    };
+    toggle.addEventListener('click', () => controller.setOpen(!controller.getState().open));
+    const choices = (state, field) => Array.isArray(state.dict?.[field]) ? state.dict[field] : DEF[field] || [];
+    const checkbox = (checked, change, attrs = {}) => h('input', { type: 'checkbox', checked, onchange: e => change(e.target.checked), ...attrs });
+    const option = (item, selected) => h('option', { value: key(item), selected: key(item) === selected }, name(item));
+
+    function editor(state) {
+      const envelope = state.envelope, edit = state.edit;
+      scopeSummaries = {};
+      fieldset = h('fieldset', { class: 'dd-fieldset' }); createButton = null;
+      if (!envelope) {
+        createButton = h('button', { class: 'dd-btn', type: 'button', onclick: () => controller.create() }, '解释原文并生成草案');
+        fieldset.append(h('p', { class: 'dd-n' }, '1 解释原文 → 2 核对并保存结构化版本 → 3 确认签发'),
+          h('textarea', { class: 'dd-ta', 'aria-label': '政令原文', placeholder: '例如：未来三个月提高就业，财政支出不超过30。', oninput: e => controller.setText(e.target.value) }, state.text),
+          h('p', { class: 'dd-n' }, '当前使用词典规则识别目标、动作、范围与常见数量句式。未识别或有歧义的内容会列出，请核对预览。'), createButton);
+        form.replaceChildren(fieldset); return;
+      }
+      const source = envelope.interpreter === 'rules-v1' ? '词典规则解释 · rules-v1（仅识别已登记词条与句式）'
+        : envelope.interpreter === 'manual' ? '人工结构化修订' : `解释来源：${envelope.interpreter || '未提供'}`;
+      fieldset.append(h('p', { class: 'dd-n' }, `案号 ${state.selectedId} · 草案 v${envelope.draft.draft_revision} · ${source}`),
+        h('div', { class: 'dd-raw' }, envelope.draft.original_text || envelope.decree?.raw_text || ''),
+        h('p', {}, envelope.draft.summary || '请按下列结构化字段核对政令。'));
+      const diagnostics = array(envelope.diagnostics);
+      if (diagnostics.length) {
+        fieldset.append(h('section', { class: 'dd-diagnostics' }, h('b', {}, '解释诊断'),
+          h('ul', {}, diagnostics.map(d => h('li', { class: d.level === 'error' ? 'dd-error' : '' },
+            `${d.level === 'error' ? '错误' : '待核对'}：${d.message}${d.field ? `（${name(d.field)}）` : ''}${d.fragment ? ` · 原文片段：“${d.fragment}”` : ''}`))),
+          h('p', { class: 'dd-n' }, '错误需修改对应字段或改写原文重建，仅勾选核对不能消除错误。保存后由服务端重新校验。'),
+          h('label', {}, checkbox(state.acknowledge, value => controller.acknowledge(value)), ' 我已核对未识别和歧义内容，以保存后的结构化解释为准')));
+      }
+      const goals = h('section', { class: 'dd-section' }, h('h4', {}, '政策目标（可多选）'), h('p', { class: 'dd-n' }, '有有效硬约束或正数软优先级时，可以不选目标。'));
+      for (const item of choices(state, 'goal_types')) goals.append(h('label', { class: 'dd-chip' }, checkbox(edit.goals.includes(key(item)), checked => controller.edit(next => {
+        next.goals = next.goals.filter(value => value !== key(item)); if (checked) next.goals.push(key(item));
+      })), name(item)));
+      fieldset.append(goals);
+      const constraints = h('section', { class: 'dd-section' }, h('h4', {}, '硬约束（可添加多条）'));
+      edit.hard_constraints.forEach((rule, index) => {
+        const type = h('select', { 'aria-label': `第${index + 1}条约束类型`, onchange: e => controller.edit(next => {
+          next.hard_constraints[index] = e.target.value === 'forbid_action' ? { type: e.target.value, action_type: '' } : { type: e.target.value, limit: '' };
+        }, true) }, choices(state, 'hard_constraint_types').map(item => option(item, rule.type)));
+        const input = rule.type === 'forbid_action'
+          ? h('select', { 'aria-label': `第${index + 1}条禁止动作`, onchange: e => controller.edit(next => { next.hard_constraints[index].action_type = e.target.value; }) },
+            h('option', { value: '' }, '选择要禁止的动作'), choices(state, 'action_types').map(item => option(item, rule.action_type)))
+          : h('input', { class: 'dd-in', type: 'number', min: 0, max: rule.type === 'max_tax_rate' ? 100 : undefined, step: 'any',
+            'aria-label': `第${index + 1}条约束数值`, value: typeof rule.limit === 'number' ? rule.limit * (rule.type === 'max_tax_rate' ? 100 : 1) : '',
+            oninput: e => controller.edit(next => { next.hard_constraints[index].limit = e.target.value === '' ? '' : Number(e.target.value) / (rule.type === 'max_tax_rate' ? 100 : 1); }) });
+        constraints.append(h('div', { class: 'dd-rule' }, type, input, rule.type === 'forbid_action' ? '' : rule.type === 'max_tax_rate' ? '%' : '预算单位',
+          h('button', { type: 'button', class: 'dd-small', onclick: () => controller.edit(next => { next.hard_constraints.splice(index, 1); }, true) }, '移除')));
+      });
+      constraints.append(h('button', { type: 'button', class: 'dd-small', onclick: () => controller.edit(next => { next.hard_constraints.push({ type: 'forbid_action', action_type: '' }); }, true) }, '＋ 添加约束'));
+      fieldset.append(constraints);
+      const scope = h('section', { class: 'dd-section' }, h('h4', {}, '适用范围'), h('p', { class: 'dd-n' }, '任一选中主体或地区匹配即适用；主体和地区都不选时为全国。'));
+      for (const [dimension, label] of [['agents', '主体'], ['regions', '地区']]) {
+        const summary = h('summary'); scopeSummaries[dimension] = summary;
+        const options = h('div', { class: 'dd-scope' });
+        for (const item of choices(state, dimension)) options.append(h('label', { class: 'dd-chip' }, checkbox(edit.scope[dimension].includes(key(item)), checked => controller.edit(next => {
+          next.scope[dimension] = next.scope[dimension].filter(id => id !== key(item)); if (checked) next.scope[dimension].push(key(item));
+        })), name(item)));
+        scope.append(h('details', {}, summary, options));
+      }
+      if (diagnostics.some(d => d.level === 'error' && d.field === 'scope')) {
+        scope.append(h('label', { class: 'dd-chip' }, checkbox(state.scopeConfirmed, checked => controller.confirmScope(checked)), '以当前选择的适用范围为准'),
+          h('p', { class: 'dd-n' }, '若明确需要全国适用，请将主体和地区都留空，再勾选此项并保存。此项仅确认范围，不忽略其他解析错误。'));
+      }
+      fieldset.append(scope);
+      const duration = h('input', { class: 'dd-in', type: 'number', min: 1, step: 1, value: edit.duration_ticks ?? '', 'aria-label': '期限（游戏日）',
+        oninput: e => controller.edit({ duration_ticks: e.target.value }) });
+      fieldset.append(h('section', { class: 'dd-section' }, h('h4', {}, '期限（游戏日）'), h('div', { class: 'dd-inline' }, duration,
+        [30, 90, 180, 360].map(days => h('button', { type: 'button', class: 'dd-small', onclick: () => { duration.value = days; controller.edit({ duration_ticks: days }); } }, String(days)))),
+        h('p', { class: 'dd-n' }, '留空表示未指定期限；实际生效与到期时间由内核确认。')));
+      const priorities = h('section', { class: 'dd-section' }, h('h4', {}, '软优先级（0～1，可不设）'));
+      for (const item of choices(state, 'soft_priority_types')) {
+        const id = key(item), enabled = Object.hasOwn(edit.soft_priorities, id);
+        const weight = h('input', { class: 'dd-in', type: 'number', min: 0, max: 1, step: 'any', value: enabled ? edit.soft_priorities[id] : 0.5,
+          disabled: !enabled, 'aria-label': `${name(item)}权重`, oninput: e => controller.edit(next => { next.soft_priorities[id] = e.target.value === '' ? '' : Number(e.target.value); }) });
+        priorities.append(h('div', { class: 'dd-priority' }, h('label', {}, checkbox(enabled, checked => {
+          weight.disabled = !checked; controller.edit(next => { if (checked) next.soft_priorities[id] = Number(weight.value); else delete next.soft_priorities[id]; });
+        }), ` ${name(item)}`), weight));
+      }
+      fieldset.append(priorities);
+      const replaces = h('select', { 'aria-label': '替换一份生效中的政令', onchange: e => controller.edit({ replaces_decree_id: e.target.value }) }, h('option', { value: '' }, '不替换现行政令'));
+      for (const decree of state.list.filter(d => d.status === 'active' && String(d.id) !== state.selectedId)) replaces.append(h('option', { value: decree.id,
+        selected: String(decree.id) === edit.replaces_decree_id }, `${decree.id} · ${String(decree.raw_text || '').slice(0,70)}`));
+      fieldset.append(h('section', { class: 'dd-section' }, h('h4', {}, '替换现行政令（可选）'), replaces));
+      form.replaceChildren(fieldset);
     }
-  };
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
-})();
+
+    function render(state) {
+      body.hidden = !state.open; actions.hidden = !state.open || !state.envelope && !controller.controls().canRetry; toggle.textContent = state.open ? '收起' : '展开';
+      headerInfo.textContent = state.ready ? `生效 ${state.list.filter(d => d.status === 'active').length} · 排队 ${state.list.filter(d => d.status === 'queued').length}` : '正在同步对局';
+      if (renderedEpoch !== state.formEpoch) { editor(state); renderedEpoch = state.formEpoch; }
+      if (fieldset) fieldset.disabled = !state.ready || state.busy || (!!state.envelope && state.envelope.status !== 'draft');
+      if (createButton) createButton.disabled = !state.ready || state.busy || !state.text.trim();
+      for (const [dimension, label] of [['agents', '主体'], ['regions', '地区']]) if (scopeSummaries[dimension]) scopeSummaries[dimension].textContent = `按${label}匹配 · 已选 ${array(state.edit?.scope?.[dimension]).length}`;
+      const gate = controller.controls();
+      savedStatus.textContent = state.loading ? '正在读取服务器草案…' : state.envelope
+        ? state.dirty ? '有未保存的编辑：请先保存新版本，再确认。'
+          : `${STATUS[state.envelope.status] || state.envelope.status} · 已保存草案 v${state.envelope.draft.draft_revision}${gate.canConfirm ? ' · 可确认' : ''}`
+        : '';
+      const notes = [];
+      if (state.message) notes.push(h('p', { class: `dd-msg ${state.message.kind}` }, state.message.text));
+      if (state.remoteChanged) notes.push(h('p', { class: 'dd-msg warning' }, '服务器已有更新的草案版本，请载入最新版本后核对。'));
+      if (state.envelope && state.paused && state.envelope.status === 'draft') notes.push(h('p', { class: 'dd-msg warning' }, '模拟已暂停：确认后的政令先排队，恢复时由内核复核并生效。'));
+      messages.replaceChildren(...notes);
+      const buttons = [];
+      if (state.envelope) buttons.push(
+        h('button', { type: 'button', class: 'dd-small', disabled: state.busy, onclick: () => controller.compose() }, '另拟新稿'),
+        h('button', { type: 'button', class: 'dd-small', disabled: state.busy, onclick: () => controller.loadDraft(state.selectedId) }, '载入服务器最新版本'),
+        h('button', { type: 'button', class: 'dd-btn', disabled: !gate.canSave, onclick: () => controller.saveDraft() }, '保存草案新版本'),
+        h('button', { type: 'button', class: 'dd-btn primary', disabled: !gate.canConfirm, onclick: () => controller.confirm() }, state.paused ? '按已保存版本确认并排队' : '按已保存版本确认签发'));
+      if (gate.canRetry) buttons.push(h('button', { type: 'button', class: 'dd-btn', onclick: () => controller.retry() }, '重试上次请求（沿用原命令）'));
+      actions.replaceChildren(...buttons);
+      const signature = JSON.stringify([state.list, state.busy]);
+      if (signature !== recordsSignature) {
+        recordsSignature = signature;
+        records.replaceChildren(h('h4', {}, '政令记录 · 点击从服务器恢复'), state.list.length
+          ? h('ul', { class: 'dd-list' }, [...state.list].reverse().map(decree => h('li', { class: 'dd-record' },
+            h('button', { type: 'button', disabled: state.busy, onclick: () => controller.loadDraft(String(decree.id)) }, `${decree.id}${decree.draft_revision ? ` · 草案 v${decree.draft_revision}` : ''}　${decree.raw_text || ''}`),
+            h('span', { class: 'dd-pill' }, `${STATUS[decree.status] || decree.status}${decree.version ? ` · 政令 v${decree.version}` : ''}${decree.error ? ` · ${decree.error}` : ''}`))))
+          : h('p', { class: 'dd-n' }, '尚无政令记录。'));
+      }
+    }
+    global.addEventListener('game-state', event => controller.receiveState(event.detail));
+    render(controller.getState()); refresh();
+  }
+
+  if (typeof module !== 'undefined' && module.exports) module.exports = { createDecreeController, normalizeInterpretation };
+  if (global.document) {
+    if (global.document.readyState === 'loading') global.document.addEventListener('DOMContentLoaded', () => mount(global.document));
+    else mount(global.document);
+  }
+})(typeof window !== 'undefined' ? window : globalThis);

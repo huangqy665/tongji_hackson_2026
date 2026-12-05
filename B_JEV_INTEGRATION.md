@@ -2,7 +2,7 @@
 
 ## 当前默认行为
 
-网页通过 Node 的唯一 Lua 宿主运行，Python worker 只做候选选择。默认 `DECISION_MODE=local` 使用明确标识的本地策略，不需要模型文件或密钥，不发模型网络请求。
+网页通过 Node 的唯一 Lua 宿主运行，Python worker 负责候选选择及独立的纯规则政令解释。默认 `DECISION_MODE=local` 使用明确标识的本地策略，不需要模型文件或密钥，不发模型网络请求。政令解释使用 `rules-v1`，不依赖 DECISION_MODE，也不调用 Jev；详见 B_DECREE_PIPELINE.md。
 
 主入口见 README.md。独立的 `examples.jev_finance` 继续保留为财政切片示例，它拥有独立测试世界，不会修改网页所在的对局。
 
