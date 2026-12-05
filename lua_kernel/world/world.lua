@@ -163,6 +163,7 @@ function M.new_world(seed)
     world.accounting_totals.initial.production_goods = world.accounting_totals.initial.production_goods + acc.production_goods
   end
 
+  require("world.events").initialize(world)
   return world
 end
 

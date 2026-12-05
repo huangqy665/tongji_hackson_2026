@@ -236,6 +236,10 @@ function Kernel.get_agent_view(agent_id, history_limit)
   return JSON.encode(World.build_agent_view(W, agent_id, history_limit), { indent = true })
 end
 
+function Kernel.get_world_events(viewer_id, after_cursor, limit)
+  return JSON.encode(require("world.events").read(W, viewer_id, after_cursor, limit))
+end
+
 function Kernel.get_snapshot()
   return JSON.encode(World.build_snapshot(W))
 end

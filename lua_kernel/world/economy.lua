@@ -194,6 +194,7 @@ function M.step_tick(world)
   Decree.activate_scheduled_decrees(world, tick_events)
 
   -- 1. 推进多日专项计划（分期核销国库预留单）
+  require("world.events").step(world, tick_events)
   advance_active_plans(world, tick_events)
 
   -- 2. 原料市场采购流通

@@ -346,6 +346,7 @@ function M.generate_candidates(world, agent_id, build_agent_view_fn)
     for _,c in ipairs(candidates) do credit_candidates[#credit_candidates+1]=c end
     candidates=credit_candidates
   end
+  require("world.events").append_candidates(world, agent_id, candidates)
   world.candidate_batch_seq = (world.candidate_batch_seq or 0) + 1
   local batch_id = world.candidate_batch_seq
   local batch = { candidates = {}, rejected = {} }
@@ -511,6 +512,10 @@ function M.execute_candidate(world, request_id, agent_id, candidate_id, version_
 
   if cand.action_type=='plan_review' then return Projects.execute(world,request_id,agent_id,cand.params) end
   if cand.params.credit_operation then return Credit.execute_candidate(world,request_id,agent_id,cand) end
+
+  if cand.params.event_response == "deliver_now" then
+    return require("world.events").respond(world, request_id, agent_id, cand.params.event_id)
+  end
 
   if cand.params.role_report or cand.params.subscription then
     return Actions.execute(world, request_id, agent, cand)
@@ -928,6 +933,10 @@ end
 -- Failed and queued attempts do not claim a key; resumed commands use this same gate.
 local function bind_request(operation, execute, describe)
   return function(world, request_id, actor, ...)
+    -- Reject before decisions create proposals, reservations or queued work.
+    if type(request_id) == "string" and request_id:sub(1, 4) == "evt:" then
+      return {ok=false, reason="reserved_event_request_id"}
+    end
     local intent = describe(...)
     intent.operation, intent.actor = operation, actor
     local store = world.ledger
