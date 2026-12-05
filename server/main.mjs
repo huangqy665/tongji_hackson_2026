@@ -12,6 +12,9 @@ const port = Number(process.env.PORT ?? 4173);
 const dayMs = 5000;
 let started = false;
 let timer;
+let deadline;
+// Express unfinished time at 1× so pauses and speed changes preserve day progress.
+let remainingDayMs = dayMs;
 let tail = Promise.resolve();
 
 // Timer advances and HTTP actions share one ordered stream into the single Lua world.
@@ -21,17 +24,26 @@ function enqueue(work) {
   return result;
 }
 
-function scheduleDay() {
+function stopDay() {
+  if (timer === undefined) return;
+  remainingDayMs = Math.max(0, deadline - performance.now()) * game.speed;
   clearTimeout(timer);
   timer = undefined;
-  if (!started || game.snapshot.paused) return;
+}
+
+function scheduleDay() {
+  if (!started || game.snapshot.paused || timer !== undefined) return;
+  const delay = remainingDayMs / game.speed;
+  deadline = performance.now() + delay;
   const next = setTimeout(() => {
     enqueue(async () => {
       if (next !== timer) return;
+      timer = undefined;
       await game.step();
+      remainingDayMs = dayMs;
       scheduleDay();
     }).catch(error => console.error('游戏时钟已停止', error.message));
-  }, dayMs);
+  }, Math.ceil(delay));
   timer = next;
 }
 
@@ -71,11 +83,29 @@ async function api(method, url, data) {
     if (url === '/api/decrees') return game.submit(data.text);
     const decree = url.match(/^\/api\/decrees\/([\w-]+)\/confirm$/);
     if (decree) return game.confirm(decree[1], data.interpretation);
-    let state;
-    if (url === '/api/pause') state = await game.pause(data.paused);
-    if (url === '/api/step') state = await game.step();
-    if (url === '/api/reset') state = await game.reset();
-    if (state) {
+    if (url === '/api/pause') {
+      if (data.paused !== game.snapshot.paused) {
+        await game.pause(data.paused);
+        if (data.paused) stopDay();
+        else scheduleDay();
+      }
+      return game.state();
+    }
+    if (url === '/api/speed') {
+      if (!Number.isInteger(data.speed) || data.speed < 1 || data.speed > 5) {
+        throw new RequestError(400, '倍速必须为 1 至 5 的整数');
+      }
+      if (data.speed !== game.speed) {
+        stopDay();
+        game.speed = data.speed;
+        scheduleDay();
+      }
+      return game.state();
+    }
+    if (url === '/api/reset') {
+      const state = await game.reset();
+      stopDay();
+      remainingDayMs = dayMs;
       scheduleDay();
       return state;
     }

@@ -1,20 +1,20 @@
 # 本地游戏接口
 
-网页入口为 `frontend/index.html`。HTTP 服务与网页同源，JSON 请求使用 `Content-Type: application/json`。服务持有一局持续运行的 A 内核，每五秒推进一个游戏日。各客户端读取同一局。
+网页入口为 `frontend/index.html`。HTTP 服务与网页同源，JSON 请求使用 `Content-Type: application/json`。各客户端共享一局 A 内核和一个时钟，首次读取状态时启动。1× 时每五秒推进一个游戏日，5× 时每秒推进一日。所有档位均按日依次结算。
 
 | 调用 | 用途及返回 |
 | --- | --- |
-| `GET /api/state` | `{snapshot,events,decrees}`。日期、暂停、主体、财政和地区均取自 snapshot。 |
+| `GET /api/state` | `{snapshot,speed,events,decrees}`。speed 是 1 至 5 的整数，日期、暂停、主体、财政和地区取自 snapshot。 |
 | `GET /api/agents/:id` | 主体视野，含 `agent_id,agent_name,clearance,visible_state,confirmed_deltas,execution_results`。 |
 | `POST /api/pause` | `{paused:true或false}`，返回最新 state。 |
-| `POST /api/step` | `{}`，推进一天并返回 state；暂停时冻结。 |
-| `POST /api/reset` | `{}`，重新开局并返回 state。 |
+| `POST /api/speed` | `{speed:2}`，接受 1 至 5 的整数。改变速度保留当日进度；暂停期间可预选恢复后的速度。返回最新 state。 |
+| `POST /api/reset` | `{}`，重新开局、恢复 1× 并返回 state。 |
 | `POST /api/decrees` | `{text:"政令原文"}`，返回 `{decree,registered_dictionary}`；草案 ID 为 `decree.id`。 |
 | `POST /api/decrees/:id/confirm` | `{interpretation:{goals:["raise_employment"],hard_constraints:[{type:"max_tax_rate",limit:0.15}],duration_ticks:90}}`。返回 `{ok,queued?,decree_version?}`。目标可多选，约束可为空。 |
 
 `snapshot` 的实际字段见 `lua_kernel/world/world.lua` 的 `build_snapshot`。`agents_status` 带 id、name、system_group、active、state。`message_links` 是最近实际发生的有向互动，可包含 29 主体之外的玩家；关系的起点、终点、文字为 from、to、label。`regions` 为三区数组。`macro` 包含 treasury_balance、treasury_locked、treasury_available 及各项国家指标。`events` 是近期内核事件，至少含 id、type、tick、summary。`decrees` 中每项有 id、raw_text、status、version，状态含 draft、queued、active、expired、repealed。
 
-本阶段由玩家手动选择草案的结构化解释，目标和约束使用内核在 registered_dictionary 返回的词典。暂停期间确认的命令排队，恢复后的结果以服务返回为准。自由文本的自动解释、Jev 主体决策、玩家直接裁决暂未接入。
+本阶段由玩家手动选择草案的结构化解释，目标和约束使用内核在 registered_dictionary 返回的词典。暂停期间确认的命令排队，恢复后的结果以服务返回为准。A 阶段二支持指定地区和生效日、中央裁决及执行追溯。当前 HTTP 接口开放全国政令和有效期限。自由文本的自动解释、Jev 主体决策、玩家直接裁决暂未接入。
 
 ### 字段对照
 

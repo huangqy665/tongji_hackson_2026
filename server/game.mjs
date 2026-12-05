@@ -45,7 +45,10 @@ function interpretationOf(value, dictionary, decrees) {
 function normalizeDecree(decree) {
   decree.goals = list(decree.goals);
   decree.hard_constraints = list(decree.hard_constraints);
-  if (decree.scope) decree.scope.agents = list(decree.scope.agents);
+  if (decree.scope) {
+    decree.scope.agents = list(decree.scope.agents);
+    decree.scope.regions = list(decree.scope.regions);
+  }
   return decree;
 }
 
@@ -63,13 +66,14 @@ export class Game {
   }
 
   state() {
-    return { snapshot: this.snapshot, events: this.events, decrees: [...this.decrees.values()],
+    return { snapshot: this.snapshot, speed: this.speed, events: this.events, decrees: [...this.decrees.values()],
       ...(this.dictionary ? { registered_dictionary: this.dictionary } : {}) };
   }
 
   async reset() {
     const result = await this.kernel.call('reset');
     this.updateSnapshot(result.snapshot);
+    this.speed = 1;
     this.events = [];
     this.decrees.clear();
     this.queued.length = 0;
