@@ -5,6 +5,7 @@ local Authority = require("governance.authority")
 local Ledger = require("ledger.ledger")
 local Contracts = require("ledger.contracts")
 
+local Actions = require("agents.actions")
 local M = {}
 
 local function copy(value)
@@ -12,6 +13,29 @@ local function copy(value)
   local result = {}
   for key, item in pairs(value) do result[key] = copy(item) end
   return result
+end
+
+local function queue_ai(world, item)
+  world.ledger.ai_queue[#world.ledger.ai_queue + 1] = copy(item)
+  return {
+    ok = true,
+    queued = true,
+    queue = "ai_queue",
+    reason = "world_paused_queued_for_resume"
+  }
+end
+
+local function display_amount(amount)
+  if amount == math.floor(amount) then return string.format("%.0f", amount) end
+  return string.format("%.2f", amount)
+end
+
+local function valid_amount(amount)
+  if type(amount) ~= "number" or not (amount >= 0 and amount < math.huge) then
+    return false
+  end
+  local cents = amount * 100
+  return cents < math.huge and math.abs(cents - math.floor(cents + 0.5)) <= 1e-6
 end
 
 local function originating_decree(world, action)
@@ -26,6 +50,8 @@ local function check_candidate(world, candidate, agent_id)
   payload.actor_id = agent_id
   payload.target_id = payload.receiver
   payload.action_type = candidate.action_type
+  local ok, reason = Actions.check(world, world.agents[agent_id], candidate)
+  if not ok then return false, reason end
   return Authority.check_hard_constraints(world, payload)
 end
 
@@ -130,14 +156,7 @@ local function build_budget_candidates(world, agent)
       params = alloc_even
     }
 
-    -- 方案 C：加税填补缺口（用于验证政令硬约束自动过滤）
-    full.tax_rate_delta = 0.05
-    candidates[#candidates + 1] = {
-      candidate_id = "cand_raise_tax_gap",
-      action_type = "budget_allocation",
-      label = "提高税率 5% 以同时满足全部 110 预算",
-      params = full
-    }
+    -- 税率变化不会在本回合产生可预留资金，不提供超出余额的全额方案。
   end
 
   return candidates, prop_ids
@@ -166,15 +185,30 @@ end
 
 local function build_generic_candidates(world, agent)
   local arch = agent.action_tree.archetype
+  if agent.id == "class_capitalists" then
+    local list = {Actions.report_candidate(world, agent)}
+    local amount = math.min(10, Ledger.get_available_balance(world, agent.id, "money"))
+    if amount > 0 then table.insert(list, 1, {candidate_id="cand_subscribe_private", action_type="resource_transfer",
+      label="Subscribe private enterprise capital", params={receiver="private_enterprise", subscription=amount}}) end
+    return list
+  end
   if arch == "enterprise_operator" then
     local avail = Ledger.get_available_balance(world, agent.id, "money")
     local list = {}
+    local facility = world.facilities[agent.action_tree.facility_id]
+    if not facility or facility.owner_id ~= agent.id then
+      for _, id in ipairs(world.facility_order) do
+        if world.facilities[id].owner_id == agent.id then facility = world.facilities[id]; break end
+      end
+    end
+    if not facility or facility.owner_id ~= agent.id then return {Actions.report_candidate(world, agent)} end
+    local facility_id = facility.id
     if avail >= 0.01 then
       list[#list + 1] = {
         candidate_id = "cand_expand_output_" .. agent.id,
         action_type = "produce_invest",
         label = "按当前资金与原料全力扩产",
-        params = { facility_id = agent.action_tree.facility_id, invest_money = math.min(20, avail), mode = "expand" },
+        params = { facility_id = facility_id, invest_money = math.min(20, avail), mode = "expand" },
         hard_check_ok = true
       }
     end
@@ -182,7 +216,7 @@ local function build_generic_candidates(world, agent)
       candidate_id = "cand_maintain_" .. agent.id,
       action_type = "produce_invest",
       label = "维持基准运转率",
-      params = { facility_id = agent.action_tree.facility_id, invest_money = 0, mode = "maintain" },
+      params = { facility_id = facility_id, invest_money = 0, mode = "maintain" },
       hard_check_ok = true
     }
     return list
@@ -208,8 +242,10 @@ local function build_generic_candidates(world, agent)
       {
         candidate_id = "cand_report_status_" .. agent.id,
         action_type = "info_report",
-        label = "汇总管辖域状态并上报",
-        params = { note = "routine_coordination" },
+        label = Actions.duties[agent.id][1],
+        params = { role_report = agent.action_tree.archetype ~= "local_governor",
+          receiver = agent.action_tree.archetype == "local_governor" and "ministry_finance" or nil },
+        evidence = Actions.report(world, agent),
         hard_check_ok = true
       }
     }
@@ -242,6 +278,7 @@ function M.generate_candidates(world, agent_id, build_agent_view_fn)
   local batch = { candidates = {}, rejected = {} }
   local legal = {}
   for _, candidate in ipairs(candidates) do
+    Actions.describe(agent, candidate)
     local ok, reason = check_candidate(world, candidate, agent_id)
     if ok then
       legal[#legal + 1] = candidate
@@ -261,14 +298,35 @@ function M.generate_candidates(world, agent_id, build_agent_view_fn)
     pending_proposal_ids = watched_proposals
   }
 
+  -- Watch pertinent decree identities; new constraints are always rechecked at execution.
+  version_guard.relevant_decrees = {}
+  version_guard.action_scopes = {}
+  for _, c in ipairs(legal) do
+    local payload = copy(c.params)
+    payload.actor_id, payload.target_id = agent_id, payload.receiver
+    version_guard.action_scopes[#version_guard.action_scopes + 1] = payload
+  end
+  for _, decree in ipairs(world.decrees.list) do
+    for _, c in ipairs(legal) do
+      local payload = copy(c.params)
+      payload.actor_id, payload.target_id = agent_id, payload.receiver
+      if Authority.decree_applies(world, decree, payload) then
+        version_guard.relevant_decrees[decree.id] = decree.version
+      end
+    end
+  end
   batch.guard = copy(version_guard)
   local context = agent.jev_context
   context.batches = context.batches or {}
   context.batches[batch_id] = batch
+  context.batch_order = context.batch_order or {}
+  context.batch_order[#context.batch_order + 1] = batch_id
+  if #context.batch_order > 8 then context.batches[table.remove(context.batch_order, 1)] = nil end
 
   return {
     ok = true,
     agent_id = agent_id,
+    activation = { pathway = "generate_candidates(agent_id)", mode = "on_demand", wake_hook = "agents.actions.wake" },
     view = build_agent_view_fn(world, agent_id),
     candidates = legal,
     version_guard = version_guard
@@ -279,7 +337,19 @@ end
 function M.validate_version_guard(world, guard)
   if not guard then return true, "no_guard" end
 
-  if guard.decree_version ~= nil and guard.decree_version ~= world.decrees.version then
+  if guard.relevant_decrees then
+    for _, d in ipairs(world.decrees.list) do
+      for _, payload in ipairs(guard.action_scopes or {}) do
+        if Authority.decree_applies(world, d, payload) and guard.relevant_decrees[d.id] ~= d.version then
+          return false, "stale_decree_version:" .. d.id
+        end
+      end
+    end
+    for id, version in pairs(guard.relevant_decrees) do
+      local d = world.decrees.by_id[id]
+      if not d or d.version ~= version or d.status ~= "ACTIVE" then return false, "stale_decree_version:" .. id end
+    end
+  elseif guard.decree_version ~= nil and guard.decree_version ~= world.decrees.version then
     return false, string.format("stale_decree_version:expected=%d,actual=%d", guard.decree_version, world.decrees.version)
   end
 
@@ -322,9 +392,11 @@ local function attach_plan(world, proposal, amount, reservation_id, approval)
 end
 
 function M.execute_candidate(world, request_id, agent_id, candidate_id, version_guard)
-  -- 0. 幂等优先检查
-  if request_id and world.ledger.by_request_id[request_id] then
-    return Ledger.commit_atomic(world, { request_id = request_id, actor = agent_id })
+  if world.paused then
+    return queue_ai(world, {
+      type = "apply", request_id = request_id, agent_id = agent_id,
+      candidate_id = candidate_id, version_guard = version_guard
+    })
   end
 
   local agent = world.agents[agent_id]
@@ -363,6 +435,10 @@ function M.execute_candidate(world, request_id, agent_id, candidate_id, version_
     return { ok = false, reason = guard_reason }
   end
 
+  if cand.params.role_report or cand.params.subscription then
+    return Actions.execute(world, request_id, agent, cand)
+  end
+
   -- A. 预算分配：创建跨时间步 LOCKED 预留单（可用余额立刻锁减，账面余额随 30 天项目进度分期核销）
   if cand.action_type == "budget_allocation" then
     local funding_acc = cand.params.funding_account or "national_treasury"
@@ -371,6 +447,19 @@ function M.execute_candidate(world, request_id, agent_id, candidate_id, version_
     for k, _ in pairs(allocs) do targets[#targets + 1] = k end
     table.sort(targets)
 
+    local total = 0
+    for _, pid in ipairs(cand.params.proposal_ids) do
+      local p = world.contracts.prop_by_id[pid]
+      local grant = cand.params.proposal_allocations[pid] or 0
+      if not p or not world.facilities[p.payload.target_facility] or not world.agents[p.sender] then
+        return {ok=false, reason="invalid_project_recipient_or_facility"}
+      end
+      local allowed, why = Authority.check_permission(world, agent_id, "budget_allocation", p.sender)
+      if not allowed then return {ok=false, reason=why} end
+      if grant < 0 or grant > (p.payload.counter_amount or p.payload.amount) then return {ok=false, reason="invalid_grant"} end
+      total = total + grant
+    end
+    if total > Ledger.get_available_balance(world, funding_acc, "money") + 1e-6 then return {ok=false, reason="insufficient_budget"} end
     local created_res_by_proposal = {}
     local created_res_ids = {}
     local auth_refs = {}
@@ -506,7 +595,7 @@ function M.execute_candidate(world, request_id, agent_id, candidate_id, version_
 
   -- C. 通用动作（报告/生产/劳动响应等）
   else
-    local ok_perm, ref_or_err = Authority.check_permission(world, agent_id, cand.action_type, agent_id)
+    local ok_perm, ref_or_err = Authority.check_permission(world, agent_id, cand.action_type, cand.params.receiver or agent_id)
     if not ok_perm then return { ok = false, reason = ref_or_err } end
 
     local facility, investment
@@ -524,7 +613,7 @@ function M.execute_candidate(world, request_id, agent_id, candidate_id, version_
       end
       facility = world.facilities[cand.params.facility_id]
       if not facility or facility.owner_id ~= agent_id then return { ok = false, reason = "invalid_investment_facility" } end
-      investment = want_invest
+      investment = math.floor(want_invest * 100 + 1e-6) / 100
     end
     local report, summary
     if agent.action_tree.archetype == "local_governor" and cand.action_type == "info_report" then
@@ -542,12 +631,17 @@ function M.execute_candidate(world, request_id, agent_id, candidate_id, version_
       summary = string.format("%s：生活物资 %.2f，生产物资 %.2f，产能利用率 %.2f%%，短缺 %.2f", agent.name,
         report.inventory.survival_goods, report.inventory.production_goods, report.utilization * 100, report.food_shortage)
     end
+    -- Contractors receive payment; construction consumes actual owned materials.
+    local contractor = agent_id == "private_enterprise" and "soe_enterprise" or "private_enterprise"
+    local materials = investment and math.floor(math.min(investment * 0.45,
+      Ledger.get_available_balance(world, agent_id, "production_goods")) * 100 + 1e-6) / 100
     local res = Ledger.commit_atomic(world, {
-      mints_burns = investment and { { account = agent_id, resource = "money", delta = -investment, reason = "enterprise_expansion_investment" } },
-      conditions = report or investment and { facility_id = facility.id, capacity_gain = investment * 0.15 },
+      transfers = investment and {{from=agent_id, to=contractor, resource="money", amount=investment}},
+      mints_burns = investment and {{account=agent_id, resource="production_goods", delta=-materials, reason="construction_material_consumption"}},
+      conditions = report or investment and { facility_id = facility.id, capacity_gain = investment * 0.15, contractor = contractor, materials_consumed = materials },
       request_id = request_id,
       actor = agent_id,
-      target = agent_id,
+      target = cand.params.receiver or agent_id,
       type = cand.action_type,
       plan_id = candidate_id,
       time_cost = 1,
@@ -570,13 +664,19 @@ end
 
 -- 跨主体提案还价（最多还价 1 次；第 2 次自动升级至中央裁决）
 function M.counter_proposal(world, request_id, actor_id, proposal_id, new_amount)
-  if request_id and world.ledger.by_request_id[request_id] then
-    return Ledger.commit_atomic(world, { request_id = request_id, actor = actor_id })
+  if world.paused then
+    return queue_ai(world, {
+      type = "counter", request_id = request_id, actor_id = actor_id,
+      proposal_id = proposal_id, new_amount = new_amount
+    })
   end
   local prop = world.contracts.prop_by_id[proposal_id]
   if not prop then return { ok = false, reason = "unknown_proposal:" .. tostring(proposal_id) } end
   if actor_id ~= prop.sender and actor_id ~= prop.receiver then
     return { ok = false, reason = "actor_not_party_to_proposal:" .. tostring(actor_id) }
+  end
+  if not valid_amount(new_amount) then
+    return { ok = false, reason = "invalid_counter_amount" }
   end
   local ok_hc, hc_reason = Authority.check_hard_constraints(world, {
     action_type = "contract_org",
@@ -595,13 +695,14 @@ function M.counter_proposal(world, request_id, actor_id, proposal_id, new_amount
     return { ok = false, reason = hc_reason }
   end
 
+  local amount_text = display_amount(new_amount)
   local res_c = Contracts.apply_counter(world, proposal_id, actor_id, new_amount)
   if not res_c.ok then return res_c end
 
   local other = (actor_id == prop.sender) and prop.receiver or prop.sender
   local summary = res_c.escalated
-    and string.format("提案 %s 超过一次还价上限，自动升级至中央裁决（当前争议额 %.0f）", proposal_id, new_amount)
-    or string.format("%s 对提案 %s 提出还价 %.0f（状态：COUNTERED）", world.agents[actor_id].name, proposal_id, new_amount)
+    and string.format("提案 %s 超过一次还价上限，自动升级至中央裁决（当前争议额 %s）", proposal_id, amount_text)
+    or string.format("%s 对提案 %s 提出还价 %s（状态：COUNTERED）", world.agents[actor_id].name, proposal_id, amount_text)
 
   local led = Ledger.commit_atomic(world, {
     request_id = request_id,
@@ -621,7 +722,7 @@ function M.counter_proposal(world, request_id, actor_id, proposal_id, new_amount
       from = actor_id,
       to = res_c.escalated and "central_finance_comm" or other,
       link_type = res_c.escalated and "arbitration" or "counter",
-      label = res_c.escalated and "升级中央裁决" or string.format("还价 %.0f", new_amount),
+      label = res_c.escalated and ("升级中央裁决 " .. amount_text) or ("还价 " .. amount_text),
       ledger_id = led.ledger_entry.id
     })
   end
@@ -636,10 +737,23 @@ end
 
 -- 中央裁决升级后的提案（仅具备中央裁决权限的主体可执行）
 function M.arbitrate_proposal(world, request_id, arbiter_id, proposal_id, approved_amount)
-  if request_id and world.ledger.by_request_id[request_id] then
-    return Ledger.commit_atomic(world, { request_id = request_id, actor = arbiter_id })
+  if world.paused then
+    local item = {
+      type = "arbitrate", request_id = request_id, arbiter_id = arbiter_id,
+      proposal_id = proposal_id, approved_amount = approved_amount
+    }
+    if arbiter_id == "player_leader" then
+      world.ledger.player_queue[#world.ledger.player_queue + 1] = copy(item)
+      return {
+        ok = true,
+        queued = true,
+        queue = "player_queue",
+        reason = "world_paused_queued_for_resume"
+      }
+    end
+    return queue_ai(world, item)
   end
-  local ok_perm, ref_or_err = Authority.check_permission(world, arbiter_id, "admin_execution", "ministry_finance")
+  local ok_perm, ref_or_err = Authority.check_permission(world, arbiter_id, "central_arbitration", "ministry_finance")
   if not ok_perm then
     return { ok = false, reason = "arbiter_lacks_central_authority:" .. tostring(ref_or_err) }
   end
@@ -650,13 +764,37 @@ function M.arbitrate_proposal(world, request_id, arbiter_id, proposal_id, approv
   if not ({ ESCALATED_CENTRAL = true, COUNTERED = true, PENDING = true })[prop.status] then
     return { ok = false, reason = "proposal_not_arbitratable:" .. prop.status }
   end
-  if type(approved_amount) ~= "number" or not (approved_amount >= 0 and approved_amount < math.huge)
-      or math.abs(approved_amount * 100 - math.floor(approved_amount * 100 + 0.5)) > 1e-6 then
+  if not valid_amount(approved_amount) then
     return { ok = false, reason = "invalid_approved_amount" }
   end
+  local ok_hc, hc_reason = Authority.check_hard_constraints(world, {
+    action_type = "admin_execution",
+    actor_id = arbiter_id,
+    target_id = prop.sender,
+    target_facility = prop.payload and prop.payload.target_facility or nil,
+    sector = prop.payload and prop.payload.sector or nil,
+    allocations = approved_amount > 0 and { [prop.sender] = approved_amount } or nil,
+    fiscal_spend = approved_amount
+  })
+  if not ok_hc then
+    Ledger.record_execution_result(world, arbiter_id, {
+      request_id = request_id,
+      status = "REJECTED",
+      reason = hc_reason,
+      summary = "中央裁决违反政令硬约束：" .. hc_reason
+    })
+    return { ok = false, reason = hc_reason }
+  end
+  local arbiter = world.agents[arbiter_id]
+  local arbiter_name = arbiter_id == "player_leader" and "最高玩家" or (arbiter and arbiter.name)
+  if type(arbiter_name) ~= "string" then
+    return { ok = false, reason = "invalid_arbiter_display_name:" .. tostring(arbiter_id) }
+  end
+  local amount_text = display_amount(approved_amount)
+  local arbitration_summary = string.format("%s 裁决提案 %s：核定金额 %s（状态：RESOLVED）", arbiter_name, proposal_id, amount_text)
   local reservation, reason
   if approved_amount > 0 then
-    if not world.facilities[prop.payload.target_facility] or not world.agents[prop.sender] then
+    if not prop.payload or not world.facilities[prop.payload.target_facility] or not world.agents[prop.sender] then
       return { ok = false, reason = "invalid_project_recipient_or_facility" }
     end
     reservation, reason = Ledger.create_reservation(world, {
@@ -680,7 +818,7 @@ function M.arbitrate_proposal(world, request_id, arbiter_id, proposal_id, approv
     visibility = "ministry",
     scope = { arbiter_id, prop.sender, prop.receiver },
     authority_ref = ref_or_err,
-    summary = string.format("%s 裁决提案 %s：核定金额 %.0f（状态：RESOLVED）", world.agents[arbiter_id].name, proposal_id, approved_amount)
+    summary = arbitration_summary
   })
   if not led.ok then
     if reservation then Ledger.release_reservation(world, reservation.id) end
@@ -692,7 +830,7 @@ function M.arbitrate_proposal(world, request_id, arbiter_id, proposal_id, approv
       from = arbiter_id,
       to = prop.sender,
       link_type = "arbitration",
-      label = string.format("中央裁决 %.0f", approved_amount),
+      label = "中央裁决 " .. amount_text,
       ledger_id = led.ledger_entry.id
     })
   return {
@@ -704,5 +842,48 @@ function M.arbitrate_proposal(world, request_id, arbiter_id, proposal_id, approv
     ledger_entry = led.ledger_entry
   }
 end
+
+-- Bind each successful public decision to its stable intent, independent of batches,
+-- prerequisites and tick. Keep the complete receipt for operations with extra fields.
+-- Failed and queued attempts do not claim a key; resumed commands use this same gate.
+local function bind_request(operation, execute, describe)
+  return function(world, request_id, actor, ...)
+    local intent = describe(...)
+    intent.operation, intent.actor = operation, actor
+    local store = world.ledger
+    store.decision_requests = store.decision_requests or {}
+    if request_id and store.by_request_id[request_id] then
+      local saved = store.decision_requests[request_id]
+      local same = saved ~= nil
+      if same then
+        for key, value in pairs(intent) do
+          if saved.intent[key] ~= value then same = false end
+        end
+        for key, value in pairs(saved.intent) do
+          if intent[key] ~= value then same = false end
+        end
+      end
+      if not same then return {ok=false, reason="request_id_conflict"} end
+      local result = copy(saved.result)
+      result.idempotent_hit = true
+      return result
+    end
+    local result = execute(world, request_id, actor, ...)
+    if request_id and result.ok and not result.queued then
+      store.decision_requests[request_id] = {intent=copy(intent), result=copy(result)}
+    end
+    return result
+  end
+end
+
+M.execute_candidate = bind_request("candidate", M.execute_candidate, function(candidate_id)
+  return {candidate_id=candidate_id}
+end)
+M.counter_proposal = bind_request("counter", M.counter_proposal, function(proposal_id, amount)
+  return {proposal_id=proposal_id, amount=amount}
+end)
+M.arbitrate_proposal = bind_request("arbitration", M.arbitrate_proposal, function(proposal_id, amount)
+  return {proposal_id=proposal_id, amount=amount}
+end)
 
 return M

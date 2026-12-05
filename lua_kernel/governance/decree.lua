@@ -3,6 +3,27 @@
 -- 负责向 Jev 暴露已注册实体/目标/约束词典，并在玩家确认后激活新版本政令
 
 local M = {}
+local V = require("governance.validation")
+local function notify(world, decree, event_type)
+  local recipients = {}
+  local scope = decree.scope or {}
+  for _,id in ipairs(world.agent_order) do
+    local hit = #(scope.agents or {})==0 and #(scope.regions or {})==0
+    for _,a in ipairs(scope.agents or {}) do if a==id then hit=true end end
+    for _,r in ipairs(scope.regions or {}) do
+      for _,ar in ipairs(world.agents[id].jurisdiction or {}) do if ar==r then hit=true end end
+    end
+    if hit then
+      recipients[#recipients+1]=id
+      world.pending_wakeups[id]=true
+      local inbox=world.agents[id].inbox
+      inbox[#inbox+1]={sender=decree.issuer,receiver=id,type=event_type,decree_id=decree.id,
+        decree_version=decree.version,expiry_tick=decree.expiry_tick,
+        payload={raw_text=decree.raw_text,scope=V.copy(scope),goals=V.copy(decree.goals),hard_constraints=V.copy(decree.hard_constraints),soft_priorities=V.copy(decree.soft_priorities)}}
+    end
+  end
+  return recipients
+end
 
 function M.new_store()
   return {
@@ -52,6 +73,7 @@ function M.submit_decree(world, raw_text, issuer)
     }
   end
 
+  if issuer and issuer ~= "player_leader" then return {status="unsupported",reason="unauthorized_issuer"} end
   local store = world.decrees
   store.seq = store.seq + 1
   local decree_id = string.format("decree_%03d", store.seq)
@@ -96,6 +118,72 @@ function M.confirm_decree(world, decree_id, interp)
     return { ok = false, reason = "invalid_interpretation_payload" }
   end
 
+  local valid, reason = V.interpretation(world, interp, M.get_registered_dictionary(world))
+  if not valid then return {ok=false,reason=reason} end
+  interp = V.copy(interp)
+  local modes=0
+  for _,key in ipairs({'replaces_decree_id','amends_decree_id','repeals_decree_id'}) do if interp[key]~=nil then modes=modes+1 end end
+  if modes>1 then return {ok=false,reason='conflicting_revision_modes'} end
+  local revision=interp.amends_decree_id or interp.repeals_decree_id
+  if revision then
+    local old=store.by_id[revision]
+    if not old or old.status~='ACTIVE' or revision==decree_id then return {ok=false,reason='invalid_revision_target'} end
+    if interp.amends_decree_id then
+      for _,key in ipairs({'scope','goals','hard_constraints','soft_priorities','authorization','kind','expiry_tick'}) do
+        if interp[key]==nil then interp[key]=V.copy(old[key]) end
+      end
+      interp.replaces_decree_id=revision
+    end
+  end
+  valid, reason = V.interpretation(world, interp, M.get_registered_dictionary(world))
+  if not valid then return {ok=false,reason=reason} end
+  -- 先验证所有日期输入；失败时草案、旧令及全局版本均保持不变。
+  local function valid_day(value)
+    return type(value) == "number" and value >= 0 and value < math.huge
+      and value == math.floor(value)
+  end
+  local effective_tick = interp.effective_tick
+  if effective_tick == nil then effective_tick = world.tick end
+  if not valid_day(effective_tick) then
+    return { ok = false, reason = "invalid_effective_tick: expected a non-negative finite integer" }
+  end
+  local expiry_tick = interp.expiry_tick
+  if expiry_tick ~= nil then
+    if not valid_day(expiry_tick) then
+      return { ok = false, reason = "invalid_expiry_tick: expected a non-negative finite integer" }
+    end
+    if expiry_tick < effective_tick then
+      return { ok = false, reason = "expiry_tick_before_effective_tick" }
+    end
+  end
+  if interp.duration_ticks ~= nil then
+    if not valid_day(interp.duration_ticks) then
+      return { ok = false, reason = "invalid_duration_ticks: expected a non-negative finite integer" }
+    end
+    -- 保留期限优先及到期日包含在有效期内的既有语义。
+    expiry_tick = effective_tick + interp.duration_ticks
+    if not valid_day(expiry_tick) or expiry_tick < effective_tick then
+      return { ok = false, reason = "invalid_expiry_tick: duration overflow" }
+    end
+  end
+
+  -- 替代令必须引用已确认的其他政令，且有效窗口尚未结束。
+  if interp.replaces_decree_id ~= nil then
+    if interp.replaces_decree_id == decree_id then
+      return { ok = false, reason = "replacement_self_reference" }
+    end
+    local target = store.by_id[interp.replaces_decree_id]
+    if not target then
+      return { ok = false, reason = "unknown_replacement_target" }
+    end
+    if target.status ~= "ACTIVE" then
+      return { ok = false, reason = "replacement_target_not_confirmed" }
+    end
+    if expiry_tick ~= nil and expiry_tick < world.tick then
+      return { ok = false, reason = "replacement_window_ended" }
+    end
+  end
+
   -- 校验硬约束类型是否全部在白名单内
   local allowed_hc = {
     max_tax_rate = true,
@@ -109,36 +197,51 @@ function M.confirm_decree(world, decree_id, interp)
     end
   end
 
+  if expiry_tick and expiry_tick < world.tick then return {ok=false,reason='decree_window_ended'} end
+  if interp.authorization then
+    for _,g in ipairs(interp.authorization.grants or {}) do
+      if g.expires_tick and (g.expires_tick < effective_tick or (expiry_tick and g.expires_tick > expiry_tick)) then
+        return {ok=false,reason='grant_outside_decree_window'}
+      end
+    end
+  end
   store.version = store.version + 1
   decree.version = store.version
   decree.status = "ACTIVE"
+  decree.kind = interp.kind or 'decree'
+  decree.authorization = interp.authorization or decree.authorization
+  decree.amends_decree_id = interp.amends_decree_id
+  decree.repeals_decree_id = interp.repeals_decree_id
   decree.scope = interp.scope or decree.scope
   decree.goals = interp.goals or {}
   decree.hard_constraints = interp.hard_constraints or {}
   decree.soft_priorities = interp.soft_priorities or {}
-  decree.effective_tick = interp.effective_tick or world.tick
-  if interp.duration_ticks then
-    decree.expiry_tick = decree.effective_tick + interp.duration_ticks
-  else
-    decree.expiry_tick = interp.expiry_tick
-  end
-  for _, agent_id in ipairs({ "central_general_office", "central_finance_comm", "ministry_industry", "ministry_agriculture" }) do
-    world.pending_wakeups[agent_id] = true
-  end
+  decree.effective_tick = effective_tick
+  decree.expiry_tick = expiry_tick
+  local recipients = notify(world, decree, "decree_registered")
   decree.replaces_decree_id = interp.replaces_decree_id
 
-  if decree.replaces_decree_id and store.by_id[decree.replaces_decree_id] then
-    store.by_id[decree.replaces_decree_id].status = "REPEALED"
+  if decree.effective_tick <= world.tick then
+    decree.pending_activation = false
+    if (decree.replaces_decree_id or decree.repeals_decree_id) and store.by_id[decree.replaces_decree_id or decree.repeals_decree_id] then
+      store.by_id[decree.replaces_decree_id or decree.repeals_decree_id].status = "REPEALED"
+      notify(world, store.by_id[decree.replaces_decree_id or decree.repeals_decree_id], "decree_repealed")
+    end
+  else
+    -- 未来生效的替代令：在到达 effective_tick 之前不提前撤销旧令
+    decree.pending_activation = true
   end
 
   -- 登记政令发布事件，供定向通知与唤醒中央办公厅/财经委/财政部等
   world.events[#world.events + 1] = {
     id = string.format("evt_%03d_%03d", world.tick, #world.events + 1),
     tick = world.tick,
+    sender = decree.issuer, receivers = recipients, payload = { raw_text = decree.raw_text },
     type = "decree_activated",
     decree_id = decree.id,
     decree_version = decree.version,
-    summary = "政令正式生效：" .. decree.raw_text
+    effective_tick = decree.effective_tick,
+    summary = (decree.pending_activation and "政令已登记（待生效）：" or "政令正式生效：") .. decree.raw_text
   }
 
   return {
@@ -150,12 +253,43 @@ function M.confirm_decree(world, decree_id, interp)
   }
 end
 
+-- 到达未来政令的 effective_tick 时：撤销被替代旧令、发出正式生效事件并唤醒相关主体
+function M.activate_scheduled_decrees(world, tick_events)
+  local activated = {}
+  local store = world.decrees
+  for _, decree in ipairs(store.list) do
+    if decree.status == "ACTIVE" and decree.pending_activation and world.tick >= decree.effective_tick then
+      decree.pending_activation = false
+      if decree.expiry_tick and world.tick > decree.expiry_tick then decree.status="EXPIRED" end
+      if decree.status=="ACTIVE" and (decree.replaces_decree_id or decree.repeals_decree_id) and store.by_id[decree.replaces_decree_id or decree.repeals_decree_id] then
+        store.by_id[decree.replaces_decree_id or decree.repeals_decree_id].status = "REPEALED"
+      notify(world, store.by_id[decree.replaces_decree_id or decree.repeals_decree_id], "decree_repealed")
+      end
+      notify(world, decree, 'decree_effective')
+      local ev = {
+        id = string.format("evt_%03d_%03d", world.tick, #world.events + #tick_events + 1),
+        tick = world.tick,
+        date = world.date,
+        type = "decree_effective",
+        decree_id = decree.id,
+        decree_version = decree.version,
+        replaces_decree_id = decree.replaces_decree_id,
+        summary = "预约政令正式生效：" .. decree.raw_text
+      }
+      tick_events[#tick_events + 1] = ev
+      activated[#activated + 1] = decree.id
+    end
+  end
+  return activated
+end
+
 -- 检查并过期到期政令
 function M.expire_decrees(world)
   local expired = {}
   for _, decree in ipairs(world.decrees.list) do
     if decree.status == "ACTIVE" and decree.expiry_tick and world.tick > decree.expiry_tick then
       decree.status = "EXPIRED"
+      notify(world, decree, "decree_expired")
       expired[#expired + 1] = decree.id
       world.events[#world.events + 1] = {
         id = string.format("evt_%03d_%03d", world.tick, #world.events + 1),
@@ -178,6 +312,7 @@ function M.get_active_decrees(world)
         id = decree.id,
         version = decree.version,
         raw_text = decree.raw_text,
+        scope = decree.scope, authorization = decree.authorization, kind = decree.kind,
         goals = decree.goals,
         hard_constraints = decree.hard_constraints,
         soft_priorities = decree.soft_priorities,

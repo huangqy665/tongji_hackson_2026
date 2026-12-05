@@ -8,6 +8,7 @@ local Economy = require("world.economy")
 local Decree = require("governance.decree")
 local DecisionTree = require("agents.decision_tree")
 local Ledger = require("ledger.ledger")
+local Credit = require("world.credit")
 
 local Kernel = {}
 local W = World.new_world(20261205)
@@ -22,6 +23,19 @@ end
 function Kernel.reset(seed)
   W = World.new_world(seed or 20261205)
   return JSON.encode({ ok = true, snapshot = World.build_snapshot(W) })
+end
+
+-- Host scheduler lifecycle only; candidate/view reads never start a decision.
+function Kernel.begin_decision(request_id, agent_id)
+  if agent_id ~= "player_leader" and not W.agents[agent_id] then return JSON.encode({ok=false,reason="unknown_agent"}) end
+  W.decisions_in_flight = W.decisions_in_flight or {}
+  if W.decisions_in_flight[request_id] then return JSON.encode({ok=false,reason="decision_in_flight"}) end
+  W.decisions_in_flight[request_id] = agent_id
+  return JSON.encode({ok=true})
+end
+function Kernel.end_decision(request_id)
+  if W.decisions_in_flight then W.decisions_in_flight[request_id] = nil end
+  return JSON.encode({ok=true})
 end
 
 -- 接口 1：submit_decree(raw_text)
@@ -56,20 +70,6 @@ end
 -- 接口 4：apply_decision(request_id, agent_id, candidate_id, version_guard)
 function Kernel.apply_decision(request_id, agent_id, candidate_id, version_guard)
   local guard = as_table(version_guard)
-  if W.paused then
-    W.ledger.ai_queue[#W.ledger.ai_queue + 1] = {
-      request_id = request_id,
-      agent_id = agent_id,
-      candidate_id = candidate_id,
-      version_guard = guard
-    }
-    return JSON.encode({
-      ok = true,
-      queued = true,
-      queue = "ai_queue",
-      reason = "world_paused_queued_for_resume"
-    })
-  end
   local res = DecisionTree.execute_candidate(W, request_id, agent_id, candidate_id, guard)
   return JSON.encode(res)
 end
@@ -84,11 +84,53 @@ function Kernel.arbitrate_proposal(request_id, arbiter_id, proposal_id, approved
   return JSON.encode(DecisionTree.arbitrate_proposal(W, request_id, arbiter_id, proposal_id, approved_amount))
 end
 
+-- Additive commercial credit API; actor_id is the host-authorized game actor.
+function Kernel.credit_candidates(actor_id)
+  return JSON.encode(Credit.candidates(W, actor_id))
+end
+
+function Kernel.credit_positions(actor_id)
+  return JSON.encode(Credit.positions(W, actor_id))
+end
+
+function Kernel.propose_credit(request_id, actor_id, candidate_id)
+  return JSON.encode(Credit.command(W, 'propose', request_id, actor_id, candidate_id))
+end
+
+function Kernel.confirm_credit(request_id, actor_id, proposal_id)
+  return JSON.encode(Credit.command(W, 'confirm', request_id, actor_id, proposal_id))
+end
+
+function Kernel.repay_credit(request_id, actor_id, proposal_id, amount)
+  return JSON.encode(Credit.command(W, 'repay', request_id, actor_id, proposal_id, amount))
+end
+
+local function protected(fn, ...)
+  local ok, res = pcall(fn, ...)
+  if not ok then return { ok = false, reason = "execution_error", detail = tostring(res) } end
+  if type(res) ~= "table" then return { ok = false, reason = "invalid_result" } end
+  return res
+end
+
 local function run_player_cmd(cmd)
+  if type(cmd) ~= "table" or type(cmd.type) ~= "string" then
+    return { ok = false, reason = "invalid_player_command" }
+  end
+  if cmd.type == "assign_office" then
+    return require('governance.public').assign(W, cmd.request_id, cmd.person_id, cmd.office_id)
+  end
+  if cmd.type == 'credit' then
+    return { ok = false, reason = "credit_not_player_command" }
+  end
   if cmd.type == "confirm_decree" then
     return JSON.decode(Kernel.confirm_decree(cmd.decree_id, cmd.interpretation))
   elseif cmd.type == "submit_decree" then
     return Decree.submit_decree(W, cmd.raw_text, "player_leader")
+  elseif cmd.type == "arbitrate" then
+    if cmd.arbiter_id ~= nil and cmd.arbiter_id ~= "player_leader" then
+      return { ok = false, reason = "invalid_player_arbiter" }
+    end
+    return DecisionTree.arbitrate_proposal(W, cmd.request_id, "player_leader", cmd.proposal_id, cmd.approved_amount)
   else
     return { ok = false, reason = "unknown_player_cmd:" .. tostring(cmd.type) }
   end
@@ -96,7 +138,19 @@ end
 
 -- 接口 5a：enqueue_player_command(cmd)
 function Kernel.enqueue_player_command(cmd)
-  local parsed = as_table(cmd)
+  local ok, parsed = pcall(as_table, cmd)
+  if not ok or type(parsed) ~= "table" or type(parsed.type) ~= "string" then
+    return JSON.encode({ ok = false, reason = "invalid_player_command" })
+  end
+  if parsed.type == "credit" then
+    return JSON.encode({ ok = false, reason = "credit_not_player_command" })
+  end
+  if parsed.type == "assign_office" then
+    return JSON.encode(run_player_cmd(parsed))
+  end
+  if parsed.type == "arbitrate" and parsed.arbiter_id ~= nil and parsed.arbiter_id ~= "player_leader" then
+    return JSON.encode({ ok = false, reason = "invalid_player_arbiter" })
+  end
   if W.paused then
     W.ledger.player_queue[#W.ledger.player_queue + 1] = parsed
     return JSON.encode({
@@ -114,17 +168,34 @@ function Kernel.set_paused(flag)
   local was_paused = W.paused
   W.paused = (flag == true)
 
-  local drained = { player_results = {}, ai_results = {} }
+  local drained = { player_results = {}, ai_results = {}, decision_receipts = {} }
   if was_paused and not W.paused then
     for _, cmd in ipairs(W.ledger.player_queue) do
-      drained.player_results[#drained.player_results + 1] = run_player_cmd(cmd)
+      drained.player_results[#drained.player_results + 1] = protected(run_player_cmd, cmd)
     end
     W.ledger.player_queue = {}
 
-    for _, item in ipairs(W.ledger.ai_queue) do
-      drained.ai_results[#drained.ai_results + 1] = DecisionTree.execute_candidate(
-        W, item.request_id, item.agent_id, item.candidate_id, item.version_guard
-      )
+    for _, queued in ipairs(W.ledger.ai_queue) do
+      local item = type(queued) == "table" and queued or { type = "invalid_queue_item" }
+      local result
+      if item.type == "counter" then
+        result = protected(DecisionTree.counter_proposal, W, item.request_id, item.actor_id, item.proposal_id, item.new_amount)
+      elseif item.type == "credit" then
+        result = protected(Credit.run_queued, W, item)
+      elseif item.type == "assign_office" or item.type == "submit_decree" or item.type == "confirm_decree" then
+        result = { ok = false, reason = "player_command_in_ai_queue" }
+      elseif item.type == "invalid_queue_item" then
+        result = { ok = false, reason = "invalid_queue_item" }
+      elseif item.type == "arbitrate" then
+        result = protected(DecisionTree.arbitrate_proposal, W, item.request_id, item.arbiter_id, item.proposal_id, item.approved_amount)
+      else
+        result = protected(DecisionTree.execute_candidate, W, item.request_id, item.agent_id, item.candidate_id, item.version_guard)
+        drained.decision_receipts[#drained.decision_receipts + 1] = {
+          request_id = item.request_id, agent_id = item.agent_id,
+          candidate_id = item.candidate_id, ai_result_index = #drained.ai_results + 1
+        }
+      end
+      drained.ai_results[#drained.ai_results + 1] = result
     end
     W.ledger.ai_queue = {}
   end
@@ -255,6 +326,41 @@ end
 
 if arg and arg[0] and arg[0]:match("main%.lua$") then
   print(Kernel.run_demo_test())
+end
+
+-- Additive governance interfaces; existing command/receipt queues stay authoritative.
+function Kernel.get_governance_network()
+  return JSON.encode(require('governance.public').network(W))
+end
+function Kernel.check_authorization(actor_id, action_type, target_id)
+  local ok, reason = require('governance.authority').check_permission(W, actor_id, action_type, target_id)
+  return JSON.encode({ok=ok,reason=reason})
+end
+function Kernel.assign_office(request_id, person_id, office_id)
+  return JSON.encode(require('governance.public').assign(W,request_id,person_id,office_id))
+end
+function Kernel.get_decree_registry()
+  return JSON.encode({version=W.decrees.version,decrees=W.decrees.list,dictionary=Decree.get_registered_dictionary(W)})
+end
+function Kernel.amend_decree(decree_id, draft_id, patch)
+  local p=as_table(patch)
+  if type(p)~='table' then return JSON.encode({ok=false,reason='invalid_amendment'}) end
+  p=require('governance.validation').copy(p); p.amends_decree_id=decree_id
+  return Kernel.confirm_decree(draft_id,p)
+end
+function Kernel.repeal_decree(decree_id, draft_id, effective_tick)
+  return Kernel.confirm_decree(draft_id,{repeals_decree_id=decree_id,effective_tick=effective_tick})
+end
+
+
+-- Additive read interfaces; eagerly load while the host sets the kernel cwd.
+local Reports = require('world.reports')
+function Kernel.get_player_report(options)
+  return JSON.encode(Reports.player_report(W, as_table(options)))
+end
+
+function Kernel.get_trace(query, agent_id)
+  return JSON.encode(Reports.trace(W, as_table(query), agent_id))
 end
 
 return Kernel
