@@ -1,0 +1,591 @@
+-- agents/decision_tree.lua
+-- 配置驱动的离散候选行为树生成器 + 局部依赖过期复核 + 跨时间步预算预留 + 一次还价与中央裁决
+
+local Authority = require("governance.authority")
+local Ledger = require("ledger.ledger")
+local Contracts = require("ledger.contracts")
+
+local M = {}
+
+local function copy(value)
+  if type(value) ~= "table" then return value end
+  local result = {}
+  for key, item in pairs(value) do result[key] = copy(item) end
+  return result
+end
+
+local function check_candidate(world, candidate)
+  local payload = copy(candidate.params)
+  payload.action_type = candidate.action_type
+  return Authority.check_hard_constraints(world, payload)
+end
+
+local function build_budget_candidates(world, agent)
+  local tree = agent.action_tree
+  local funding_acc = tree.funding_account or "national_treasury"
+  local avail = Ledger.get_available_balance(world, funding_acc, "money")
+  local pending = Contracts.get_pending_proposals(world, agent.id, "budget_request")
+
+  if #pending == 0 then
+    return {
+      {
+        candidate_id = "cand_hold_fiscal",
+        action_type = "info_report",
+        label = "维持当前财政结余并上报",
+        params = { funding_account = funding_acc, available_money = avail },
+        hard_check_ok = true
+      }
+    }, {}
+  end
+
+  local total_req = 0
+  local prop_ids = {}
+  for _, p in ipairs(pending) do
+    local req_amt = p.payload.counter_amount or p.payload.amount or 0
+    total_req = total_req + req_amt
+    prop_ids[#prop_ids + 1] = p.id
+  end
+
+  local candidates = {}
+
+  local function allocation()
+    return { funding_account = funding_acc, proposal_ids = prop_ids, allocations = {}, proposal_allocations = {}, fiscal_spend = 0 }
+  end
+  local function assign(plan, proposal, grant)
+    plan.proposal_allocations[proposal.id] = grant
+    plan.allocations[proposal.sender] = (plan.allocations[proposal.sender] or 0) + grant
+    plan.fiscal_spend = plan.fiscal_spend + grant
+  end
+  local full = allocation()
+  for _, proposal in ipairs(pending) do assign(full, proposal, proposal.payload.counter_amount or proposal.payload.amount) end
+  if total_req <= avail then
+    candidates[#candidates + 1] = {
+      candidate_id = "cand_approve_full",
+      action_type = "budget_allocation",
+      label = "全额核定并预留全部预算申请",
+      params = full
+    }
+  else
+    -- 方案 A：优先工业（60/40 预留分配）
+    local alloc_prio = allocation()
+    local rem = avail
+    for _, p in ipairs(pending) do
+      if p.sender == "ministry_industry" then
+        local grant = math.min(p.payload.counter_amount or p.payload.amount, rem)
+        assign(alloc_prio, p, grant)
+        rem = rem - grant
+      end
+    end
+    for _, p in ipairs(pending) do
+      if alloc_prio.proposal_allocations[p.id] == nil then
+        local grant = math.min(p.payload.counter_amount or p.payload.amount, rem)
+        assign(alloc_prio, p, grant)
+        rem = rem - grant
+      end
+    end
+    candidates[#candidates + 1] = {
+      candidate_id = "cand_alloc_60_40",
+      action_type = "budget_allocation",
+      label = "优先保障工业项目（60/40 预留分配，按日分期核销）",
+      params = alloc_prio
+    }
+
+    -- 方案 B：均衡分配（50/50）
+    local alloc_even = allocation()
+    local share = math.floor(avail / #pending)
+    for _, p in ipairs(pending) do
+      local grant = math.min(p.payload.counter_amount or p.payload.amount, share)
+      assign(alloc_even, p, grant)
+    end
+    candidates[#candidates + 1] = {
+      candidate_id = "cand_alloc_50_50",
+      action_type = "budget_allocation",
+      label = "工农均衡折中分配（50/50 预留分配）",
+      params = alloc_even
+    }
+
+    -- 方案 C：加税填补缺口（用于验证政令硬约束自动过滤）
+    full.tax_rate_delta = 0.05
+    candidates[#candidates + 1] = {
+      candidate_id = "cand_raise_tax_gap",
+      action_type = "budget_allocation",
+      label = "提高税率 5% 以同时满足全部 110 预算",
+      params = full
+    }
+  end
+
+  return candidates, prop_ids
+end
+
+local function build_ministry_requester_candidates(world, agent)
+  local tree = agent.action_tree
+  local amt = tree.default_request_amount or 50
+  return {
+    {
+      candidate_id = "cand_req_full_" .. agent.id,
+      action_type = "contract_org",
+      label = string.format("向财政部申请专项预算 %.0f（用于%s）", amt, tree.target_sector or "专项"),
+      params = { receiver = "ministry_finance", amount = amt, sector = tree.target_sector, target_facility = tree.target_facility },
+      hard_check_ok = true
+    },
+    {
+      candidate_id = "cand_req_modest_" .. agent.id,
+      action_type = "contract_org",
+      label = string.format("向财政部申请保守预算 %.0f", math.floor(amt * 0.7)),
+      params = { receiver = "ministry_finance", amount = math.floor(amt * 0.7), sector = tree.target_sector, target_facility = tree.target_facility },
+      hard_check_ok = true
+    }
+  }
+end
+
+local function build_generic_candidates(world, agent)
+  local arch = agent.action_tree.archetype
+  if arch == "enterprise_operator" then
+    local avail = Ledger.get_available_balance(world, agent.id, "money")
+    return {
+      {
+        candidate_id = "cand_expand_output_" .. agent.id,
+        action_type = "produce_invest",
+        label = "按当前资金与原料全力扩产",
+        params = { facility_id = agent.action_tree.facility_id, invest_money = math.min(20, avail), mode = "expand" },
+        hard_check_ok = true
+      },
+      {
+        candidate_id = "cand_maintain_" .. agent.id,
+        action_type = "produce_invest",
+        label = "维持基准运转率",
+        params = { facility_id = agent.action_tree.facility_id, invest_money = 0, mode = "maintain" },
+        hard_check_ok = true
+      }
+    }
+  elseif arch == "social_class_responder" then
+    return {
+      {
+        candidate_id = "cand_labor_normal_" .. agent.id,
+        action_type = "produce_invest",
+        label = "保持正常劳动供给",
+        params = { labor_effort = 1.0, home_region = agent.action_tree.home_region },
+        hard_check_ok = true
+      },
+      {
+        candidate_id = "cand_labor_petition_" .. agent.id,
+        action_type = "info_report",
+        label = "提交保障诉求报告并降低加班投入",
+        params = { labor_effort = 0.85, home_region = agent.action_tree.home_region },
+        hard_check_ok = true
+      }
+    }
+  else
+    return {
+      {
+        candidate_id = "cand_report_status_" .. agent.id,
+        action_type = "info_report",
+        label = "汇总管辖域状态并上报",
+        params = { note = "routine_coordination" },
+        hard_check_ok = true
+      }
+    }
+  end
+end
+
+-- 生成候选包 + 局部依赖 version_guard（绝不绑定全局 tick，红线 4）
+function M.generate_candidates(world, agent_id, build_agent_view_fn)
+  local agent = world.agents[agent_id]
+  if not agent then
+    return { ok = false, reason = "unknown_agent:" .. tostring(agent_id) }
+  end
+
+  local arch = agent.action_tree.archetype
+  local candidates = {}
+  local watched_proposals = {}
+  local watched_account = agent.id
+
+  if arch == "budget_allocator" then
+    watched_account = agent.action_tree.funding_account or "national_treasury"
+    candidates, watched_proposals = build_budget_candidates(world, agent)
+  elseif arch == "ministry_requester" then
+    candidates = build_ministry_requester_candidates(world, agent)
+  else
+    candidates = build_generic_candidates(world, agent)
+  end
+
+  world.candidate_batch_seq = (world.candidate_batch_seq or 0) + 1
+  local batch_id = world.candidate_batch_seq
+  local batch = { candidates = {}, rejected = {} }
+  local legal = {}
+  for _, candidate in ipairs(candidates) do
+    local ok, reason = check_candidate(world, candidate)
+    if ok then
+      legal[#legal + 1] = candidate
+      batch.candidates[candidate.candidate_id] = copy(candidate)
+    else
+      batch.rejected[candidate.candidate_id] = reason
+    end
+  end
+  local statuses = {}
+  for _, pid in ipairs(watched_proposals) do statuses[pid] = world.contracts.prop_by_id[pid].status end
+  local version_guard = {
+    candidate_batch_id = batch_id,
+    proposal_statuses = statuses,
+    decree_version = world.decrees.version,
+    watched_account = watched_account,
+    min_available_money = Ledger.get_available_balance(world, watched_account, "money"),
+    pending_proposal_ids = watched_proposals
+  }
+
+  batch.guard = copy(version_guard)
+  local context = agent.jev_context
+  context.batches = context.batches or {}
+  context.batches[batch_id] = batch
+
+  return {
+    ok = true,
+    agent_id = agent_id,
+    view = build_agent_view_fn(world, agent_id),
+    candidates = legal,
+    version_guard = version_guard
+  }
+end
+
+-- 局部依赖过期复核（红线 4：全局 tick 前进但局部依赖未变时依然合法放行）
+function M.validate_version_guard(world, guard)
+  if not guard then return true, "no_guard" end
+
+  if guard.decree_version ~= nil and guard.decree_version ~= world.decrees.version then
+    return false, string.format("stale_decree_version:expected=%d,actual=%d", guard.decree_version, world.decrees.version)
+  end
+
+  if guard.watched_account and guard.min_available_money then
+    local cur_avail = Ledger.get_available_balance(world, guard.watched_account, "money")
+    if cur_avail + 1e-6 < guard.min_available_money then
+      return false, string.format("stale_balance:%s(expected>=%.2f,actual=%.2f)", guard.watched_account, guard.min_available_money, cur_avail)
+    end
+  end
+
+  for _, pid in ipairs(guard.pending_proposal_ids or {}) do
+    local p = world.contracts.prop_by_id[pid]
+    if p and world.tick > p.expiry_tick then return false, "expired_proposal:" .. pid end
+    if not p or (guard.proposal_statuses and p.status ~= guard.proposal_statuses[pid]) or (p.status ~= "PENDING" and p.status ~= "COUNTERED") then
+      return false, "stale_proposal_status:" .. tostring(pid)
+    end
+  end
+
+  return true, "ok"
+end
+
+-- 执行候选方案：权限检查 -> 局部过期复核 -> 硬约束检查 -> 跨时间步预留锁定 -> 原子提交
+function M.execute_candidate(world, request_id, agent_id, candidate_id, version_guard)
+  -- 0. 幂等优先检查
+  if request_id and world.ledger.by_request_id[request_id] then
+    return Ledger.commit_atomic(world, { request_id = request_id, actor = agent_id })
+  end
+
+  local agent = world.agents[agent_id]
+  if not agent then
+    return { ok = false, reason = "unknown_agent:" .. tostring(agent_id) }
+  end
+
+  local batches = agent.jev_context.batches or {}
+  local batch = version_guard and batches[version_guard.candidate_batch_id]
+  if not batch then return { ok = false, reason = "unknown_candidate_batch" } end
+  if batch.rejected[candidate_id] then return { ok = false, reason = batch.rejected[candidate_id] } end
+  local cand = batch.candidates[candidate_id]
+  if not cand then
+    return { ok = false, reason = "unknown_or_expired_candidate:" .. tostring(candidate_id) }
+  end
+
+  local ok_hc, hc_reason = check_candidate(world, cand)
+  if not ok_hc then
+    Ledger.record_execution_result(world, agent_id, {
+      request_id = request_id,
+      status = "REJECTED",
+      reason = hc_reason,
+      summary = "违反政令硬约束：" .. hc_reason
+    })
+    return { ok = false, reason = hc_reason }
+  end
+
+  local ok_guard, guard_reason = M.validate_version_guard(world, batch.guard)
+  if not ok_guard then
+    Ledger.record_execution_result(world, agent_id, {
+      request_id = request_id,
+      status = "REJECTED",
+      reason = guard_reason,
+      summary = "局部依赖过期，需重新规划：" .. guard_reason
+    })
+    return { ok = false, reason = guard_reason }
+  end
+
+  -- A. 预算分配：创建跨时间步 LOCKED 预留单（可用余额立刻锁减，账面余额随 30 天项目进度分期核销）
+  if cand.action_type == "budget_allocation" then
+    local funding_acc = cand.params.funding_account or "national_treasury"
+    local allocs = cand.params.allocations or {}
+    local targets = {}
+    for k, _ in pairs(allocs) do targets[#targets + 1] = k end
+    table.sort(targets)
+
+    local created_res_by_proposal = {}
+    local created_res_ids = {}
+    local auth_refs = {}
+
+    for _, pid in ipairs(cand.params.proposal_ids) do
+      local target_id = world.contracts.prop_by_id[pid].sender
+      local amt = cand.params.proposal_allocations[pid]
+      if amt > 0 then
+        local ok_perm, ref_or_err = Authority.check_permission(world, agent_id, "budget_allocation", target_id)
+        if not ok_perm then
+          for _, rid in ipairs(created_res_ids) do Ledger.release_reservation(world, rid) end
+          return { ok = false, reason = ref_or_err }
+        end
+        local res, res_err = Ledger.create_reservation(world, {
+          account_id = funding_acc,
+          resource = "money",
+          amount = amt,
+          purpose = "multi_day_project_budget:" .. pid,
+          owner_id = agent_id,
+          target_id = target_id,
+          request_id = request_id
+        })
+        if not res then
+          for _, rid in ipairs(created_res_ids) do Ledger.release_reservation(world, rid) end
+          return { ok = false, reason = res_err }
+        end
+        created_res_ids[#created_res_ids + 1] = res.id
+        created_res_by_proposal[pid] = res.id
+        auth_refs[#auth_refs + 1] = ref_or_err
+      end
+    end
+
+    local latest_decree = world.decrees.list[#world.decrees.list]
+    local commit_res = Ledger.commit_atomic(world, {
+      request_id = request_id,
+      parent_event_id = latest_decree and latest_decree.id or nil,
+      actor = agent_id,
+      target = "multi_ministry",
+      type = "budget_allocation",
+      decree_id = latest_decree and latest_decree.id or nil,
+      plan_id = candidate_id,
+      transfers = {}, -- 资金处于 LOCKED 跨天预留中，将在 30 天建设期内分期核销划款
+      method = "authorized_admin",
+      visibility = "ministry",
+      scope = targets,
+      authority_ref = table.concat(auth_refs, ","),
+      summary = cand.label .. "（已锁定国库预留单 " .. table.concat(created_res_ids, ",") .. "）"
+    })
+
+    if not commit_res.ok then
+      for _, rid in ipairs(created_res_ids) do Ledger.release_reservation(world, rid) end
+      return commit_res
+    end
+
+    for _, pid in ipairs(cand.params.proposal_ids or {}) do
+      local p = world.contracts.prop_by_id[pid]
+      if p then
+        local granted = cand.params.proposal_allocations[pid]
+        Contracts.mark_proposal(world, pid, granted > 0 and "APPROVED" or "REJECTED", granted)
+        local rec_agent = world.agents[p.sender]
+        if rec_agent and granted > 0 then
+          rec_agent.active_plans[#rec_agent.active_plans + 1] = {
+            plan_id = "plan_" .. pid,
+            parent_event_id = commit_res.ledger_entry.id,
+            reservation_id = created_res_by_proposal[pid],
+            sector = p.payload.sector,
+            target_facility = p.payload.target_facility,
+            budget_total = granted,
+            budget_remaining = granted,
+            total_ticks = 30,
+            remaining_ticks = 30,
+            progress_pct = 0,
+            status = "ACTIVE"
+          }
+          Ledger.record_link(world, {
+            from = agent_id,
+            to = p.sender,
+            link_type = "funding",
+            label = string.format("核定预留 %.0f", granted),
+            ledger_id = commit_res.ledger_entry.id
+          })
+        end
+      end
+    end
+
+    world.events[#world.events + 1] = {
+      id = string.format("evt_%04d_%03d", world.tick, #world.events + 1),
+      tick = world.tick,
+      date = world.date,
+      type = "budget_reserved",
+      actor = agent_id,
+      ledger_id = commit_res.ledger_entry.id,
+      reservation_ids = created_res_ids,
+      summary = "财政预算预留已锁定：" .. cand.label
+    }
+
+    commit_res.reservation_ids = created_res_ids
+    return commit_res
+
+  -- B. 提交预算提案
+  elseif cand.action_type == "contract_org" then
+    local ok_perm, ref_or_err = Authority.check_permission(world, agent_id, "contract_org", cand.params.receiver)
+    if not ok_perm then return { ok = false, reason = ref_or_err } end
+
+    local latest_decree = world.decrees.list[#world.decrees.list]
+    local prop = Contracts.submit_proposal(world, {
+      sender = agent_id,
+      receiver = cand.params.receiver,
+      type = "budget_request",
+      expiry_tick = world.tick + 3,
+      decree_id = latest_decree and latest_decree.id or nil,
+      payload = {
+        amount = cand.params.amount,
+        sector = cand.params.sector,
+        target_facility = cand.params.target_facility
+      }
+    })
+    local res = Ledger.commit_atomic(world, {
+      request_id = request_id,
+      parent_event_id = latest_decree and latest_decree.id or nil,
+      actor = agent_id,
+      target = cand.params.receiver,
+      type = "contract_org",
+      plan_id = candidate_id,
+      method = "authorized_admin",
+      visibility = "ministry",
+      scope = { agent_id, cand.params.receiver },
+      authority_ref = ref_or_err,
+      summary = string.format("%s 提交预算申请 %.0f（提案 %s）", agent.name, cand.params.amount, prop.id)
+    })
+    if res.ok then
+      res.proposal_id = prop.id
+      Ledger.record_link(world, {
+        from = agent_id,
+        to = cand.params.receiver,
+        link_type = "proposal",
+        label = string.format("申请 %.0f", cand.params.amount),
+        ledger_id = res.ledger_entry.id
+      })
+    end
+    return res
+
+  -- C. 通用动作（报告/生产/劳动响应等）
+  else
+    local ok_perm, ref_or_err = Authority.check_permission(world, agent_id, cand.action_type, agent_id)
+    if not ok_perm then return { ok = false, reason = ref_or_err } end
+
+    local facility, investment
+    if cand.action_type == "produce_invest" and cand.params.mode == "expand" and cand.params.invest_money > 0 then
+      facility = world.facilities[cand.params.facility_id]
+      if not facility or facility.owner_id ~= agent_id then return { ok = false, reason = "invalid_investment_facility" } end
+      investment = cand.params.invest_money
+    end
+    local res = Ledger.commit_atomic(world, {
+      mints_burns = investment and { { account = agent_id, resource = "money", delta = -investment, reason = "enterprise_expansion_investment" } },
+      conditions = investment and { facility_id = facility.id, capacity_gain = investment * 0.15 },
+      request_id = request_id,
+      actor = agent_id,
+      target = agent_id,
+      type = cand.action_type,
+      plan_id = candidate_id,
+      method = "authorized_admin",
+      visibility = "public",
+      authority_ref = ref_or_err,
+      summary = agent.name .. "：" .. cand.label
+    })
+    if res.ok and facility then facility.capacity = facility.capacity + investment * 0.15 end
+    return res
+  end
+end
+
+-- 跨主体提案还价（最多还价 1 次；第 2 次自动升级至中央裁决）
+function M.counter_proposal(world, request_id, actor_id, proposal_id, new_amount)
+  if request_id and world.ledger.by_request_id[request_id] then
+    return Ledger.commit_atomic(world, { request_id = request_id, actor = actor_id })
+  end
+  local prop = world.contracts.prop_by_id[proposal_id]
+  if not prop then return { ok = false, reason = "unknown_proposal:" .. tostring(proposal_id) } end
+  if actor_id ~= prop.sender and actor_id ~= prop.receiver then
+    return { ok = false, reason = "actor_not_party_to_proposal:" .. tostring(actor_id) }
+  end
+
+  local res_c = Contracts.apply_counter(world, proposal_id, actor_id, new_amount)
+  if not res_c.ok then return res_c end
+
+  local other = (actor_id == prop.sender) and prop.receiver or prop.sender
+  local summary = res_c.escalated
+    and string.format("提案 %s 超过一次还价上限，自动升级至中央裁决（当前争议额 %.0f）", proposal_id, new_amount)
+    or string.format("%s 对提案 %s 提出还价 %.0f（状态：COUNTERED）", world.agents[actor_id].name, proposal_id, new_amount)
+
+  local led = Ledger.commit_atomic(world, {
+    request_id = request_id,
+    parent_event_id = proposal_id,
+    actor = actor_id,
+    target = res_c.escalated and "central_finance_comm" or other,
+    type = "contract_org",
+    method = "authorized_admin",
+    visibility = "ministry",
+    scope = { prop.sender, prop.receiver, "central_finance_comm" },
+    authority_ref = "negotiation_protocol",
+    summary = summary
+  })
+  if led.ok then
+    Ledger.record_link(world, {
+      from = actor_id,
+      to = res_c.escalated and "central_finance_comm" or other,
+      link_type = res_c.escalated and "arbitration" or "counter",
+      label = res_c.escalated and "升级中央裁决" or string.format("还价 %.0f", new_amount),
+      ledger_id = led.ledger_entry.id
+    })
+  end
+  return {
+    ok = true,
+    proposal_id = proposal_id,
+    status = res_c.status,
+    escalated = res_c.escalated,
+    ledger_entry = led.ledger_entry
+  }
+end
+
+-- 中央裁决升级后的提案（仅具备中央裁决权限的主体可执行）
+function M.arbitrate_proposal(world, request_id, arbiter_id, proposal_id, approved_amount)
+  if request_id and world.ledger.by_request_id[request_id] then
+    return Ledger.commit_atomic(world, { request_id = request_id, actor = arbiter_id })
+  end
+  local ok_perm, ref_or_err = Authority.check_permission(world, arbiter_id, "admin_execution", "ministry_finance")
+  if not ok_perm then
+    return { ok = false, reason = "arbiter_lacks_central_authority:" .. tostring(ref_or_err) }
+  end
+
+  local res_a = Contracts.apply_arbitration(world, proposal_id, arbiter_id, approved_amount)
+  if not res_a.ok then return res_a end
+
+  local prop = res_a.proposal
+  local led = Ledger.commit_atomic(world, {
+    request_id = request_id,
+    parent_event_id = proposal_id,
+    actor = arbiter_id,
+    target = prop.sender,
+    type = "admin_execution",
+    method = "authorized_admin",
+    visibility = "ministry",
+    scope = { arbiter_id, prop.sender, prop.receiver },
+    authority_ref = ref_or_err,
+    summary = string.format("%s 裁决提案 %s：核定金额 %.0f（状态：RESOLVED）", world.agents[arbiter_id].name, proposal_id, approved_amount)
+  })
+  if led.ok then
+    Ledger.record_link(world, {
+      from = arbiter_id,
+      to = prop.sender,
+      link_type = "arbitration",
+      label = string.format("中央裁决 %.0f", approved_amount),
+      ledger_id = led.ledger_entry.id
+    })
+  end
+  return {
+    ok = true,
+    proposal_id = proposal_id,
+    status = prop.status,
+    approved_amount = approved_amount,
+    ledger_entry = led.ledger_entry
+  }
+end
+
+return M
