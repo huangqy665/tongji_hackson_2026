@@ -1,53 +1,16 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" />
-  <script>location.replace('/studio/index.html' + location.search);</script>
-  <noscript><meta http-equiv="refresh" content="0;url=/studio/index.html"></noscript>
-  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-  <title>国家模拟器 · 指挥室</title>
-  <script defer src="/game-ui.js"></script>
-  <link rel="stylesheet" href="/room/skin.css">
-  <link rel="stylesheet" href="/studio/directory.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>国家模拟器</title>
+  <script>
+    location.replace("/studio/index.html" + location.search + location.hash);
+  </script>
 </head>
 <body>
-  <div class="viewport" id="viewport">
-    <div class="stage-frame" id="stageFrame">
-      <div class="stage" id="stage" role="region" aria-label="国家模拟器指挥室">
-        <img class="room-bg" src="/assets/control-room-2d.png" alt="指挥室场景" />
-        <button type="button" id="previewScope" aria-label="查看值班台" hidden><img src="/atlas/terrain.webp" alt=""></button>
-
-        <div class="wall-screen" id="wallScreen" aria-label="中央态势屏">
-          <div class="metrics-strip" id="metricsStrip"></div>
-          <div class="terrain-layer" id="terrainLayer">
-            <div class="map-plate">
-              <img class="terrain-img" src="/atlas/terrain.webp" alt="国家疆域态势" />
-              <button type="button" class="reg-pin" id="pin0" style="left:49%;top:34%" hidden></button>
-              <button type="button" class="reg-pin" id="pin1" style="left:27%;top:62%" hidden></button>
-              <button type="button" class="reg-pin" id="pin2" style="left:69%;top:63%" hidden></button>
-            </div>
-          </div>
-          <div class="screen-hud">
-            <span id="timeReadout">正在接入</span>
-            <button type="button" class="screen-hud-btn" id="wallScreenBtn">调阅目录</button>
-          </div>
-        </div>
-
-        <button type="button" class="phys-btn arm-btn" id="leftChairBtn" style="left:318px;top:297px" title="左席拟办">拟办</button>
-        <button type="button" class="phys-btn arm-btn" id="rightChairBtn" style="left:480px;top:297px" title="右席调阅">调阅</button>
-
-        <div id="keyRow"></div>
-      </div>
-    </div>
-    <section id="mobileConsole" hidden aria-labelledby="mobileTitle">
-      <h2 id="mobileTitle">值班台</h2>
-      <div id="mobileScope"></div>
-      <div id="mobileKeys" aria-label="时间控制"></div>
-      <div id="mobileStations" aria-label="工位"></div>
-    </section>
-  </div>
-
-  <script defer src="/studio/directory.js"></script>
-  <script defer src="/room/room.js"></script>
+  <noscript>
+    <a href="/studio/index.html">进入政务厅</a>
+  </noscript>
 </body>
 </html>

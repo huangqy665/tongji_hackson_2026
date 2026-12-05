@@ -13,7 +13,29 @@
 .records-detent {display:none}
 .duty-room.is-zoomed:not(.is-mobile-near) .records-detent {
   display:block;left:67.3%;top:28%;width:2.7%;height:6%;
-  color:#423b35;text-shadow:0 1px #e8d9bd;background:none;border:0;font:600 clamp(8px,.65vw,11px)/1 var(--civic-font-sans,sans-serif);white-space:nowrap
+  color:#423b35;text-shadow:0 1px #e8d9bd;font:600 clamp(8px,.65vw,11px)/1 var(--civic-font-sans,sans-serif);white-space:nowrap;
+  box-sizing: border-box;
+  border: 1px solid rgba(66, 59, 53, 0.25);
+  border-radius: 2px;
+  background: linear-gradient(180deg, rgba(245, 237, 222, 0.72) 0%, rgba(212, 200, 180, 0.56) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 251, 242, 0.7),
+    inset 0 -1px 0 rgba(66, 59, 53, 0.2),
+    0 1px 1.5px rgba(66, 59, 53, 0.16);
+  pointer-events: auto;
+}
+
+.duty-room.is-zoomed:not(.is-mobile-near) .records-detent:hover,
+.duty-room.is-zoomed:not(.is-mobile-near) .records-detent:focus-visible {
+  border-color: rgba(66, 59, 53, 0.42);
+  background: linear-gradient(180deg, rgba(250, 243, 230, 0.84) 0%, rgba(220, 208, 188, 0.66) 100%);
+}
+
+.duty-room.is-zoomed:not(.is-mobile-near) .records-detent:active {
+  background: linear-gradient(180deg, rgba(208, 196, 176, 0.72) 0%, rgba(232, 222, 204, 0.62) 100%);
+  box-shadow:
+    inset 0 1px 2px rgba(66, 59, 53, 0.28),
+    0 0.5px 1px rgba(66, 59, 53, 0.12);
 }
 .duty-room.is-zoomed:not(.is-mobile-near) .studio-hotspot {visibility:hidden}
 
