@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>国家模拟器 · 指挥室</title>
+  <script defer src="/game-ui.js"></script>
+  <link rel="stylesheet" href="/room/skin.css">
+</head>
+<body>
+  <div class="viewport" id="viewport">
+    <div class="stage-frame" id="stageFrame">
+      <div class="stage" id="stage" role="region" aria-label="国家模拟器指挥室">
+        <img class="room-bg" src="/assets/control-room-2d.png" alt="指挥室场景" />
+        <button type="button" id="previewScope" aria-label="查看值班台" hidden><img src="/atlas/terrain.webp" alt=""></button>
+
+        <div class="wall-screen" id="wallScreen" aria-label="中央态势屏">
+          <div class="metrics-strip" id="metricsStrip"></div>
+          <div class="terrain-layer" id="terrainLayer">
+            <div class="map-plate">
+              <img class="terrain-img" src="/atlas/terrain.webp" alt="国家疆域态势" />
+              <button type="button" class="reg-pin" id="pin0" style="left:49%;top:34%" hidden></button>
+              <button type="button" class="reg-pin" id="pin1" style="left:27%;top:62%" hidden></button>
+              <button type="button" class="reg-pin" id="pin2" style="left:69%;top:63%" hidden></button>
+            </div>
+          </div>
+          <div class="screen-hud">
+            <span id="timeReadout">正在接入</span>
+            <button type="button" class="screen-hud-btn" id="wallScreenBtn">调阅目录</button>
+          </div>
+        </div>
+
+        <button type="button" class="phys-btn arm-btn" id="leftChairBtn" style="left:318px;top:297px" title="左席拟办">拟办</button>
+        <button type="button" class="phys-btn arm-btn" id="rightChairBtn" style="left:480px;top:297px" title="右席调阅">调阅</button>
+
+        <div id="keyRow"></div>
+      </div>
+    </div>
+    <section id="mobileConsole" hidden aria-labelledby="mobileTitle">
+      <h2 id="mobileTitle">值班台</h2>
+      <div id="mobileScope"></div>
+      <div id="mobileKeys" aria-label="时间控制"></div>
+      <div id="mobileStations" aria-label="工位"></div>
+    </section>
+  </div>
+
+  <dialog class="sec-dialog" id="secDialog" aria-labelledby="secTitle">
+    <div class="sec-head">
+      <h2 id="secTitle">调阅目录</h2>
+      <button type="button" class="screen-hud-btn" id="closeSecBtn" style="font-size:13px;padding:4px 10px">关闭</button>
+    </div>
+    <div class="sec-grid">
+      <button type="button" class="sec-action" data-open="reports">财政与月报</button>
+      <button type="button" class="sec-action" data-open="org">机构关系</button>
+      <button type="button" class="sec-action" data-open="docket">政令案卷</button>
+      <button type="button" class="sec-action" data-open="events">政务动态</button>
+      <button type="button" class="sec-action" data-open="help">操作指南</button>
+      <button type="button" class="sec-action" data-open="decree">拟定政令</button>
+      <a class="sec-link" href="/atlas/">疆域图集</a>
+      <a class="sec-link" href="/studio/index.html">另一种控制室</a>
+    </div>
+    <div class="sec-meta" id="secMeta"></div>
+  </dialog>
+
+  <script defer src="/room/room.js"></script>
+</body>
+</html>

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>国家模拟器 · 控制室对比</title>
+  <style>
+    :root { color-scheme: dark; font: 15px/1.3 "Microsoft YaHei UI","PingFang SC",sans-serif; background: #151419; color: #e9e0cb; }
+    * { box-sizing: border-box; }
+    body { margin: 0; height: 100vh; height: 100dvh; display: grid; grid-template-rows: auto minmax(0,1fr); }
+    header { display: flex; align-items: stretch; gap: 16px; padding: 0 max(12px,env(safe-area-inset-right)) 0 max(12px,env(safe-area-inset-left)); background: #26232a; }
+    nav { display: flex; align-items: stretch; gap: 8px; }
+    header a { display: flex; align-items: center; min-height: 42px; color: #c9c2b8; padding: 0 7px; text-decoration: none; }
+    nav a { border-bottom: 3px solid transparent; padding-top: 3px; }
+    nav a[aria-current="page"] { color: #fff3d7; border-color: #cd8155; }
+    header a:hover { color: white; }
+    header a:focus-visible { outline: 2px solid #e4ba81; outline-offset: -3px; }
+    #direct { margin-left: auto; font-size: 13px; }
+    iframe { display:block; border:0; width:100%; height:100%; background:#151419; }
+    iframe[hidden] { display: none; }
+    @media(max-width:480px) { header, nav { gap: 4px; } header { font-size: 13px; } #direct { font-size: 12px; } }
+  </style>
+</head>
+<body>
+  <header>
+    <nav aria-label="选择控制室">
+      <a href="#codex" aria-current="page">Codex 值班室</a>
+      <a href="#carbon">Carbon 指挥室</a>
+    </nav>
+    <a id="direct" href="/studio/index.html">单独打开 ↗</a>
+  </header>
+  <iframe id="codex" data-src="/studio/index.html" title="Codex 值班室"></iframe>
+  <iframe id="carbon" data-src="/room/" title="Carbon 指挥室" hidden></iframe>
+  <script>
+    const frames = document.querySelectorAll('iframe');
+    const direct = document.querySelector('#direct');
+    function selectRoom() {
+      const id = location.hash === '#carbon' ? 'carbon' : 'codex';
+      for (const frame of frames) {
+        frame.hidden = frame.id !== id;
+        if (frame.hidden) continue;
+        if (!frame.hasAttribute('src')) frame.src = frame.dataset.src;
+        direct.href = frame.dataset.src;
+      }
+      for (const link of document.querySelectorAll('nav a')) {
+        if (link.hash === '#' + id) link.setAttribute('aria-current','page');
+        else link.removeAttribute('aria-current');
+      }
+    }
+    addEventListener('hashchange',selectRoom);
+    selectRoom();
+  </script>
+</body>
+</html>

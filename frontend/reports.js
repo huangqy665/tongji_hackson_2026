@@ -66,6 +66,7 @@
     <div class="rep-body">
       <div id="rep-status" class="rep-status" role="status"></div>
       <div id="rep-treasury" class="rep-sec"></div>
+      <details id="rep-macro" class="rep-sec"><summary>国家指标与财政预留</summary><div></div></details>
       <div class="rep-grid2">
         <div id="rep-months" class="rep-sec"></div>
         <div id="rep-regions" class="rep-sec"></div>
@@ -176,7 +177,7 @@
 
   function syncMonthSelect() {
     const opts = ['<option value="">当期概览</option>'].concat(
-      state.months.map((m) => `<option value="${esc(m.month_index)}">已结第 ${esc(m.month_index)} 月（${esc(m.date || `T${m.tick}`)}）</option>`)
+      state.months.map((m) => `<option value="${esc(m.month_index)}">已结第 ${esc(m.month_index)} 月（${esc(m.date || `第${m.tick}日`)}）</option>`)
     );
     const nextHtml = opts.join('');
     if (monthSel.innerHTML !== nextHtml) monthSel.innerHTML = nextHtml;
@@ -204,7 +205,7 @@
       state.renderedEvidenceRec = rec;
       return;
     }
-    const html = hasCharts() ? window.ReportCharts.evidence(rec) : `<pre>${esc(JSON.stringify(rec.entries || [], null, 2))}</pre>`;
+    const html = hasCharts() ? window.ReportCharts.evidence(rec) : '<p>凭据展示暂未载入，请重新打开。</p>';
     evidenceEl.innerHTML = `<h3>第 ${esc(mIdx)} 月财政部账目核对</h3>${scopeNote}${html}`;
     state.renderedEvidenceKey = key;
     state.renderedEvidenceRec = rec;
@@ -230,6 +231,18 @@
       ? state.months.slice(-6)
       : state.months.filter((m) => Number(m.month_index) <= Number(state.selectedMonth)).slice(-6);
     const snap = !isHist ? state.snapshot : (state.snapshot && mTick != null && Number(state.snapshot.tick) === mTick ? state.snapshot : null);
+    const macro = dlg.querySelector('#rep-macro');
+    macro.hidden = !snap?.macro || !window.GameText;
+    if (!macro.hidden) {
+      const rows = Object.entries(snap.macro).map(([key, val]) => {
+        const asPercent = key === 'employment_rate' || key === 'tax_rate';
+        const value = Number.isFinite(val) ? (asPercent ? val * 100 : val).toLocaleString('zh-CN', {maximumFractionDigits:2}) + (asPercent ? '%' : '') : '—';
+        return `<tr><th scope="row">${esc(window.GameText.label(key))}</th><td>${esc(value)}</td></tr>`;
+      });
+      const lockedCount = snap.reservations_summary?.locked_count;
+      if (Number.isInteger(lockedCount)) rows.push(`<tr><th scope="row">未核销预留单</th><td>${esc(lockedCount)} 笔</td></tr>`);
+      macro.querySelector('div').innerHTML = `<table class="tb"><tbody>${rows.join('')}</tbody></table>`;
+    }
 
     treasuryEl.innerHTML = `<h3>日财政走势</h3>` + (hasCharts() ? window.ReportCharts.treasury(daysSlice) : `<p>暂无图表组件（${daysSlice.length} 条日记录）</p>`);
     monthsEl.innerHTML = `<h3>月度对照</h3>` + (hasCharts() ? window.ReportCharts.months(monthsSlice) : `<p>暂无月报数据（${monthsSlice.length} 期）</p>`);
@@ -297,6 +310,10 @@
   });
 
   closeBtn.addEventListener('click', closeDialog);
+  window.GameReports = {
+    open(month, trigger) { state.lastTrigger = trigger; openDialog(month); },
+    close: closeDialog
+  };
   dlg.addEventListener('cancel', (e) => { e.preventDefault(); closeDialog(); });
   dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); closeDialog(); } });
 

@@ -1,6 +1,6 @@
 (function (global) {
   "use strict";
-  const INK = "#2c241b", MUTED = "#6e5f4f", PAPER = "#f7f2e7", ACCENT = "#8b3a2b", AVAIL = "#2f6645";
+  const INK = "var(--detail-ink,#2c241b)", MUTED = "var(--detail-muted,#6e5f4f)", PAPER = "transparent", ACCENT = "var(--detail-accent,#8b3a2b)", AVAIL = "var(--civic-teal,var(--detail-ink,#2f6645))";
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const num = (v, d = 0) => (typeof v === "number" && Number.isFinite(v) ? v : d);
   const fmtDash = (v) => (typeof v === "number" && Number.isFinite(v) ? String(v) : "—");
@@ -24,7 +24,7 @@
     }).join("");
     const last = list[list.length - 1];
     const lb = fmtDash(last.treasury_balance), la = fmtDash(last.treasury_available), llk = fmtDash(last.treasury_locked);
-    const svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px;height:auto;display:block">` +
+    const svg = `<svg role="img" aria-label="最近${list.length}个观测日的财政账面和可用余额变化" viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px;height:auto;display:block">` +
       `<line x1="${pad.l}" y1="${pad.t + ph}" x2="${W - pad.r}" y2="${pad.t + ph}" stroke="${MUTED}" stroke-width="1"/>` +
       `<line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${pad.t + ph}" stroke="${MUTED}" stroke-width="1"/>` +
       `<text x="${pad.l - 4}" y="${pad.t + 8}" text-anchor="end" font-size="10" fill="${MUTED}">${esc(maxV)}</text>` +
@@ -75,10 +75,11 @@
     if (!items.length) return wrap(`<p class="mu">该期暂无已入账记录</p>`);
     const ID_KEYS = ["ledger_id", "proposal_id", "reservation_id", "approval_ledger_id", "plan_id", "decree_id"];
     const html = items.map((rec, i) => {
-      const sumText = rec && typeof rec.summary === "string" && rec.summary.trim() !== "" ? rec.summary.trim() : `第${i + 1}条账目`;
+      const name = (v) => global.GameText?.label(v) || '相关项目';
+      const sumText = rec && typeof rec.summary === "string" && rec.summary.trim() !== "" ? (global.GameText?.narrative(rec.summary) || rec.summary.trim()) : `第${i + 1}条账目`;
       const ids = ID_KEYS
         .filter((k) => rec && typeof rec[k] === "string" && rec[k].trim() !== "")
-        .map((k) => `<li>${esc(k)}：<code>${esc(rec[k].trim())}</code></li>`);
+        .map((k) => `<li>${esc(name(k))}：${esc(name(rec[k].trim()))}</li>`);
       const delta = rec && rec.resource_delta && typeof rec.resource_delta === "object" ? rec.resource_delta : null;
       const acctLines = [];
       if (delta) {
@@ -86,7 +87,7 @@
           if (!resMap || typeof resMap !== "object") continue;
           for (const [resId, amt] of Object.entries(resMap)) {
             if (typeof amt === "number" && Number.isFinite(amt)) {
-              acctLines.push(`<li>账户 <code>${esc(acct)}</code> · 项目 <code>${esc(resId)}</code>：<b>${esc(sgn(amt))}</b></li>`);
+              acctLines.push(`<li>${esc(name(acct))} · ${esc(name(resId))}：<b>${esc(sgn(amt))}</b></li>`);
             }
           }
         }

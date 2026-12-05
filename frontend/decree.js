@@ -22,7 +22,8 @@
 .dd-tx{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .dd-pill{padding:0 8px;font-size:12px;background:#ebe8dc;color:#7a7566;white-space:nowrap}.dd-s-active{background:#dfe8dc;color:#1f4d3d}.dd-s-queued{background:#f1e6cc;color:#8a6a2c}.dd-s-draft,.dd-s-repealed{background:#f0e4df;color:#6b2c2c}`;
   const key = x => (typeof x === 'string' ? x : x && (x.id || x.type || x.name || x.key));
-  const nm = x => (x && x.label) || LABEL[key(x)] || key(x);
+  const nm = x => (x && x.label) || window.GameText?.label(key(x), LABEL[key(x)] || '其他事项') || LABEL[key(x)] || '其他事项';
+  const fileNumber = id => window.GameText?.label(id) || ('政令第' + String(id).split('_').at(-1) + '号');
   const h = (tag, attrs, ...kids) => {
     const el = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs || {})) k.startsWith('on') ? el.addEventListener(k.slice(2), v) : v !== false && v != null && el.setAttribute(k, v === true ? '' : v);
@@ -84,7 +85,8 @@
     const j = await r.json().catch(() => ({}));
     checkStale();
     if (!r.ok || j.ok === false) {
-      throw Object.assign(new Error(String(j.error || j.reason || j.message || `请求失败（HTTP ${r.status}）`)), { status: r.status || (j.status === 409 ? 409 : undefined) });
+      const reason = String(j.error || j.reason || j.message || '办理失败，请重试');
+      throw Object.assign(new Error(window.GameText?.narrative(reason) || reason), { status: r.status });
     }
     return j;
   };
@@ -120,7 +122,7 @@
         return;
       }
       if (e && e.status === 404) M.draft = null;
-      say('e', (e && e.status === 404) ? '草案已不存在（可能已重新开局），请重新拟办。' : (e && e.message) || '请求失败');
+      say('e', (e && e.status === 404) ? '草案已不存在，请重新拟办。' : e instanceof TypeError ? '网络中断，请重试。' : (e && e.message) || '请求失败');
       M.busy = false; save(); draw(true);
       window.dispatchEvent(new CustomEvent('game-refresh'));
     }
@@ -132,7 +134,7 @@
       const { decree, registered_dictionary: dict } = await post('/api/decrees', { text });
       M.draft = { id: decree.id, raw_text: decree.raw_text || text, goals: [], cons: {}, days: 90, seen: false };
       M.dict = dict || M.dict; M.text = '';
-      say('o', `草案 ${decree.id} 已生成，请选择解释后确认。`);
+      say('o', `${fileNumber(decree.id)}已拟定，请核对目标与限制。`);
     });
   };
   const submit = () => {
@@ -149,32 +151,32 @@
     call(async () => {
       const r = await post(`/api/decrees/${encodeURIComponent(d.id)}/confirm`, { interpretation: { goals: d.goals, hard_constraints: hc, duration_ticks: days } });
       M.draft = null; M.skip.push(String(d.id));
-      say('o', r.queued ? `政令 ${d.id} 已排队，恢复运行后生效。` : `政令 ${d.id} 已生效${r.decree_version ? `，版本 ${r.decree_version}` : ''}。`);
+      say('o', r.queued ? `${fileNumber(d.id)}已排队，恢复运行后生效。` : `${fileNumber(d.id)}已生效${r.decree_version ? `，版本 ${r.decree_version}` : ''}。`);
     });
   };
   const drawCompose = () => [
-    h('textarea', { class: 'dd-ta', placeholder: '输入政策目标、适用主体及财政约束…', oninput: e => { M.text = e.target.value; save(); } }, M.text),
+    h('textarea', { class: 'dd-ta', 'aria-label':'政令原文', placeholder: '写下你要下达的政令…', oninput: e => { M.text = e.target.value; save(); } }, M.text),
     h('div', { class: 'dd-row' }, h('span', { class: 'dd-n' }, '拟稿后核对政策解释，再予签发。'),
       h('button', { class: 'dd-btn', type: 'button', disabled: M.busy, onclick: create }, '生成政令草案 ↗')),
   ];
   const drawDraft = d => {
     const chk = (on, fn) => h('input', { type: 'checkbox', checked: on, onchange: e => { fn(e.target.checked); save(); } });
-    const days = h('input', { class: 'dd-in', type: 'number', min: 1, step: 1, value: d.days, oninput: e => { d.days = e.target.value; save(); } });
+    const days = h('input', { class: 'dd-in', 'aria-label':'政令有效天数', type: 'number', min: 1, step: 1, value: d.days, oninput: e => { d.days = e.target.value; save(); } });
     const acts = pick('action_types');
     return [
-      h('p', { class: 'dd-raw' }, `${d.id}　${d.raw_text}`),
+      h('p', { class: 'dd-raw' }, `${fileNumber(d.id)}　${d.raw_text}`),
       h('div', { class: 'dd-l' }, '目标（可多选）'),
       ...pick('goal_types').map(g => h('label', { class: 'dd-chip' }, chk(d.goals.includes(key(g)), on => { d.goals = d.goals.filter(x => x !== key(g)).concat(on ? [key(g)] : []); }), nm(g))),
       h('div', { class: 'dd-l' }, '硬约束（可不选）'),
       ...pick('hard_constraint_types').map(c => {
         const k = key(c), s = d.cons[k] || (d.cons[k] = { on: false, v: '' }), set = e => { s.v = e.target.value; save(); };
         const field = k === 'forbid_action'
-          ? h('select', { class: 'dd-in', onchange: set }, h('option', { value: '' }, acts.length ? '选择动作' : '词典暂无动作'), ...acts.map(a => h('option', { value: key(a), selected: s.v === key(a) }, nm(a))))
-          : h('input', { class: 'dd-in', type: 'number', min: 0, step: 'any', value: s.v, oninput: set });
+          ? h('select', { class: 'dd-in', 'aria-label':'选择禁止的行动', onchange: set }, h('option', { value: '' }, acts.length ? '选择行动' : '暂无登记行动'), ...acts.map(a => h('option', { value: key(a), selected: s.v === key(a) }, nm(a))))
+          : h('input', { class: 'dd-in', 'aria-label':nm(c), type: 'number', min: 0, step: 'any', value: s.v, oninput: set });
         return h('div', { class: 'dd-cr' }, h('label', { class: 'dd-chip' }, chk(s.on, on => { s.on = on; }), nm(c)), field, h('span', { class: 'dd-n' }, UNIT[k] || ''));
       }),
       h('div', { class: 'dd-l' }, '期限（游戏日）'),
-      h('div', { class: 'dd-cr' }, days, ...[30, 90, 180, 365].map(n => h('button', { class: 'dd-tg', type: 'button', onclick: () => { d.days = days.value = n; save(); } }, n))),
+      h('div', { class: 'dd-cr' }, days, ...[30, 90, 180, 360].map(n => h('button', { class: 'dd-tg', type: 'button', onclick: () => { d.days = days.value = n; save(); } }, n))),
       h('div', { class: 'dd-row' },
         h('button', { class: 'dd-tg', type: 'button', disabled: M.busy, onclick: () => { M.skip.push(String(d.id)); M.draft = null; save(); draw(true); } }, '另拟新稿'),
         h('button', { class: 'dd-btn p', type: 'button', disabled: M.busy, onclick: submit }, M.paused ? '确认并排队　→' : '确认签发　→')),
@@ -183,13 +185,13 @@
   };
   const drawForm = () => form.replaceChildren(...[...(M.draft ? drawDraft(M.draft) : drawCompose()), M.msg && h('p', { class: 'dd-msg ' + M.msg.k }, M.msg.s)].filter(Boolean));
   const drawRecs = () => recs.replaceChildren(h('div', { class: 'dd-l' }, '政令记录'), M.list.length
-    ? h('ul', { class: 'dd-li' }, ...[...M.list].reverse().map(d => h('li', { class: 'dd-it' }, h('span', { class: 'dd-id' }, String(d.id)), h('span', { class: 'dd-tx', title: d.raw_text }, d.raw_text),
-      h('span', { class: 'dd-pill dd-s-' + d.status }, (STATUS[d.status] || d.status) + (d.status !== 'draft' && d.version ? ` v${d.version}` : '')))))
+    ? h('ul', { class: 'dd-li' }, ...[...M.list].reverse().map(d => h('li', { class: 'dd-it' }, h('span', { class: 'dd-id' }, fileNumber(d.id)), h('span', { class: 'dd-tx', title: d.raw_text }, d.raw_text),
+      h('span', { class: 'dd-pill dd-s-' + d.status }, (STATUS[d.status] || '办理中') + (d.status !== 'draft' && d.version ? ` · 第${d.version}版` : '')))))
     : h('p', { class: 'dd-n' }, '尚无政令记录。'));
   const drawHead = () => {
     const cnt = s => M.list.filter(d => d.status === s).length;
     head.replaceChildren(h('h3', { class: 'dd-t' }, '政令拟办'),
-      h('span', { class: 'dd-n' }, `本期生效 ${String(cnt('active')).padStart(2, '0')}${cnt('queued') ? ` · 排队 ${cnt('queued')}` : ''}${M.draft ? ` · 待签草案 ${M.draft.id}` : ''}`),
+      h('span', { class: 'dd-n' }, `本期生效 ${String(cnt('active')).padStart(2, '0')}${cnt('queued') ? ` · 排队 ${cnt('queued')}` : ''}${M.draft ? ` · 待签 ${fileNumber(M.draft.id)}` : ''}`),
       h('button', { class: 'dd-tg', type: 'button', onclick: () => { M.open = !M.open; save(); draw(); } }, M.open ? '收起' : '展开'));
   };
   const sigs = {}, part = (id, v, fn) => { const x = JSON.stringify(v); if (sigs[id] !== x) { sigs[id] = x; fn(); } };
@@ -328,6 +330,23 @@
     window.addEventListener('game-state', onState);
     draw(true);
     window.dispatchEvent(new CustomEvent('game-refresh'));
+  };
+  window.GameDecrees = {
+    select(id) {
+      if (M.busy) return;
+      M.open = true;
+      const d = M.list.find(x => x.id === id && x.status === 'draft');
+      if (d && d.id !== M.draft?.id) {
+        M.draft = {id:d.id, raw_text:d.raw_text, goals:[], cons:{}, days:90, seen:true};
+        M.skip = M.skip.filter(x=>x!==id);
+        M.msg = null;
+      } else if (id === '' && M.draft) {
+        M.skip = M.list.filter(x=>x.status==='draft').map(x=>String(x.id));
+        M.draft = null;
+        M.msg = null;
+      }
+      save(); draw(true);
+    }
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })();

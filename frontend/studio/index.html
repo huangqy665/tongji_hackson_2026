@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>国家模拟器 · 值班室</title>
+  <link rel="stylesheet" href="/studio/studio.css">
+  <script defer src="/game-ui.js"></script>
+  <script defer src="/atlas/districts.js"></script>
+  <script defer src="/studio/studio.js"></script>
+</head>
+<body class="studio">
+  <main class="stage" aria-label="国家模拟器值班室">
+    <img class="set" src="/assets/control-room-2d.png" alt="" draggable="false">
+    <section class="crt" aria-label="中央电子屏">
+      <header class="scan-head"><h1 id="station-title">国家态势</h1><span id="display-date"></span></header>
+      <div class="screen-pages">
+        <div class="screen-page map-page" id="map-page">
+          <svg id="territory" viewBox="50 94 1460 735" preserveAspectRatio="none" aria-hidden="true">
+            <image href="/atlas/terrain.webp" x="0" y="0" width="1586" height="992" preserveAspectRatio="none"></image>
+          </svg>
+          <button class="pin industrial" data-region="industrial" type="button">工业区</button>
+          <button class="pin agricultural" data-region="agricultural" type="button">农业区</button>
+          <button class="pin commercial" data-region="admin_commercial" type="button">行政商业区</button>
+        </div>
+        <div class="screen-page reading-page" id="library-page" hidden>
+          <nav aria-label="调阅目录">
+            <button data-go="org">机构关系</button><button data-go="reports">财政月报</button>
+            <button data-go="docket">政令案卷</button><button data-go="events">政务动态</button>
+            <a href="/atlas/">全国地图室</a><a href="/room/">另一种控制室</a>
+            <button data-page="meters">国情仪表</button><button data-go="help">操作说明</button>
+            <button data-map>返回态势</button>
+          </nav>
+        </div>
+        <div class="screen-page reading-page" id="meters-page" hidden>
+          <dl class="account"><div><dt>可用财政</dt><dd data-meter="treasury_available">—</dd></div>
+          <div><dt>工业日产出</dt><dd data-meter="industrial_output">—</dd></div>
+          <div><dt>就业率</dt><dd data-meter="employment_rate">—</dd></div></dl>
+          <div class="reading-actions"><button data-go="reports">调取月报</button><button data-map>返回态势</button></div>
+        </div>
+      </div>
+      <div class="scan-foot"><span id="clock-state" role="status">正在接入</span><span id="equipment-hint">点选地区查看态势</span></div>
+    </section>
+
+    <button class="fixture cabinet" type="button" aria-label="国情仪表，查看财政、工业、就业" data-page="meters" data-tip="打开国情仪表">
+      <span class="cab-name">国情仪表</span><span class="cab-line">财政 <em data-meter="treasury_available">—</em></span>
+      <span class="cab-line">工业 <em data-meter="industrial_output">—</em></span><span class="cab-line">就业 <em data-meter="employment_rate">—</em></span>
+    </button>
+    <button class="fixture left-arm" type="button" aria-label="拟定政令" data-go="decree" data-tip="起草并签发政令"><span>拟令</span></button>
+    <button class="fixture right-arm" type="button" aria-label="调阅档案" data-page="library" data-tip="调阅报告、机构与案卷" aria-expanded="false"><span>调阅</span></button>
+    <button class="fixture clutch" type="button" aria-label="暂停时间" data-tip="拨动走时杆：暂停或继续" aria-pressed="false"></button>
+    <label class="gear" data-tip="点按刻度或拖动调速">
+      <span class="gear-grade" aria-hidden="true"><b>1</b><b>2</b><b>3</b><b>4</b><b>5</b></span>
+      <span class="gear-track" aria-hidden="true"><i></i></span>
+      <input type="range" min="1" max="5" step="1" value="1" aria-label="时钟档位，一至五倍速" aria-valuetext="1 倍速">
+    </label>
+    <button class="fixture clock-lamp" type="button" data-page="meters" aria-label="当前国情读数" data-tip="查看国情读数"><span id="rack-display">—</span></button>
+  </main>
+</body>
+</html>

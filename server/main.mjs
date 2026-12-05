@@ -125,12 +125,20 @@ const mimeTypes = new Map(Object.entries({
   '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp',
   '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2', '.woff': 'font/woff'
+  '.woff2': 'font/woff2', '.woff': 'font/woff',
+  '.md': 'text/plain; charset=utf-8', '.txt': 'text/plain; charset=utf-8'
 }));
 
 async function staticFile(url, response) {
+  // All scenes run in the same world. Keep their directory URLs canonical so
+  // their styles, artwork and scripts can use relative paths.
+  const scene = url.match(/^\/(room|studio|atlas)(\/?)$/);
+  if (url === '/' || url === '/index.html' || (scene && !scene[2])) {
+    response.writeHead(302, { Location: scene ? '/' + scene[1] + '/' : '/room/' }).end();
+    return;
+  }
   let filename;
-  try { filename = decodeURIComponent(url === '/' ? '/index.html' : url); }
+  try { filename = scene ? url + 'index.html' : decodeURIComponent(url); }
   catch { throw new RequestError(400, '资源路径无效'); }
   if (filename.includes('\\') || filename.includes('\0') || filename.split('/').some(part => part.startsWith('.'))) {
     throw new RequestError(404, '资源不存在');
