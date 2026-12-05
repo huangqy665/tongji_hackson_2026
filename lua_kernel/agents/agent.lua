@@ -175,6 +175,14 @@ local AGENT_CONFIGS = {
 function M.register_all(world)
   for idx, cfg in ipairs(AGENT_CONFIGS) do
     -- Every registered role may report its own lawful observations on demand.
+    cfg.permissions = cfg.permissions or {}
+    local extras = {'plan_review'}
+    if cfg.id=='private_enterprise' then extras[#extras+1]='loan'; extras[#extras+1]='loan_repayment' end
+    if cfg.id=='commercial_bank' then extras[#extras+1]='loan' end
+    for _,extra in ipairs(extras) do
+      local found=false; for _,permission in ipairs(cfg.permissions) do if permission==extra then found=true end end
+      if not found then cfg.permissions[#cfg.permissions+1]=extra end
+    end
     local has_report = false
     for _, permission in ipairs(cfg.permissions or {}) do
       if permission == "info_report" then has_report = true end
@@ -244,6 +252,8 @@ function M.register_all(world)
   }
   edges[#edges + 1] = { id = "capital_subscription", from_id = "class_capitalists",
     to_id = "private_enterprise", relation_type = "contract", scope = { "resource_transfer" } }
+  edges[#edges+1]={id='credit_borrower_bank',from_id='private_enterprise',to_id='commercial_bank',relation_type='contract',scope={'loan','loan_repayment'}}
+  edges[#edges+1]={id='credit_bank_borrower',from_id='commercial_bank',to_id='private_enterprise',relation_type='contract',scope={'loan'}}
   for _, e in ipairs(edges) do
     Authority.add_edge(world.authority, e)
   end

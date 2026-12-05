@@ -17,97 +17,7 @@ local function round2(x)
 end
 
 -- 1. 推进已获批多日专项计划：从国库 LOCKED 预留单分期核销划款，按日推进建设进度
-local function advance_active_plans(world, tick_events)
-  for _, aid in ipairs(world.agent_order) do
-    local ag = world.agents[aid]
-    for _, plan in ipairs(ag.active_plans or {}) do
-      if plan.status == "ACTIVE" and plan.remaining_ticks > 0 then
-        local tranche = round2(plan.budget_remaining / plan.remaining_ticks)
-        if plan.remaining_ticks == 1 then
-          tranche = round2(plan.budget_remaining)
-        elseif tranche <= 0 and plan.budget_remaining > 0 then
-          tranche = round2(math.min(plan.budget_remaining, 0.01))
-        end
-        local fac = world.facilities[plan.target_facility]
-        if fac and tranche > 0 then
-          local target_acc = fac.owner_id
-          local transfers = {}
-          if plan.reservation_id then
-            -- 跨时间步分期核销国库 LOCKED 预留单 -> 直接划拨给执行主体
-            transfers[#transfers + 1] = {
-              from = "national_treasury",
-              to = target_acc,
-              resource = "money",
-              amount = tranche,
-              partial_reservation_id = plan.reservation_id
-            }
-          elseif target_acc ~= aid then
-            transfers[#transfers + 1] = {
-              from = aid,
-              to = target_acc,
-              resource = "money",
-              amount = tranche
-            }
-          end
-
-          local prod_boost = round2(tranche * 0.45)
-          transfers[#transfers + 1] = {from=target_acc, to="private_enterprise", resource="money", amount=tranche}
-          local res = Ledger.commit_atomic(world, {
-            request_id = string.format("plan_%s_t%d", plan.plan_id, world.tick),
-            parent_event_id = plan.parent_event_id,
-            actor = aid,
-            target = target_acc,
-            type = "produce_invest",
-            plan_id = plan.plan_id,
-            proposal_id = plan.proposal_id,
-            reservation_id = plan.reservation_id,
-            approval_ledger_id = plan.approval_ledger_id,
-            decree_id = plan.decree_id,
-            decree_version = plan.decree_version,
-            time_cost = 1,
-            transfers = transfers,
-            mints_burns = {
-              { account = target_acc, resource = "production_goods", delta = -prod_boost, reason = "construction_material_consumption" }
-            },
-            method = "authorized_admin",
-            visibility = "ministry",
-            scope = { aid, target_acc, "ministry_finance" },
-            authority_ref = "approved_plan:" .. plan.plan_id,
-            summary = string.format("%s 推进项目进度（当日核销预留 %.2f，消耗生产物资 %.2f）", ag.name, tranche, prod_boost)
-          })
-
-          if res.ok and not res.idempotent_hit then
-            fac.capacity = round2(fac.capacity + tranche * 0.15)
-            plan.budget_remaining = round2(math.max(0, plan.budget_remaining - tranche))
-            plan.remaining_ticks = plan.remaining_ticks - 1
-            local done_days = (plan.total_ticks or 30) - plan.remaining_ticks
-            plan.progress_pct = round2(done_days / (plan.total_ticks or 30) * 100)
-            if plan.remaining_ticks <= 0 or plan.budget_remaining <= 1e-6 then
-              plan.remaining_ticks = 0
-              plan.status = "COMPLETED"
-              plan.progress_pct = 100
-              tick_events[#tick_events + 1] = {
-                tick = world.tick,
-                date = world.date,
-                plan_id = plan.plan_id,
-                parent_event_id = plan.parent_event_id,
-                proposal_id = plan.proposal_id,
-                reservation_id = plan.reservation_id,
-                approval_ledger_id = plan.approval_ledger_id,
-                decree_id = plan.decree_id,
-                decree_version = plan.decree_version,
-                ledger_id = res.ledger_entry.id,
-                type = "plan_completed",
-                actor = aid,
-                summary = string.format("%s 专项项目竣工（累计核销预算 %.1f，进度 100%%）", ag.name, plan.budget_total)
-              }
-            end
-          end
-        end
-      end
-    end
-  end
-end
+local advance_active_plans = require('world.projects').advance
 
 local run_raw_material_market = Rules.raw_market
 local run_facilities = Rules.produce
@@ -238,6 +148,7 @@ local function detect_woken_agents(world)
 
   for _, aid in ipairs(world.agent_order) do
     local ag = world.agents[aid]
+    if world.pending_wakeups[aid] then ag.active = true end
     if ag.active then
       local should_wake = world.pending_wakeups[aid]
       for _, cond in ipairs(ag.wakeup_conditions or {}) do

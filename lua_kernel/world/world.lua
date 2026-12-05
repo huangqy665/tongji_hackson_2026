@@ -23,6 +23,7 @@ function M.new_world(seed)
   local world = {
     seed = seed or 20261205,
     tick = 0,
+    revision = 0,
     date = format_date(0),
     paused = false,
     pending_wakeups = {},
@@ -197,6 +198,8 @@ local function compute_agent_state(world, ag)
   end
   if not world.paused then
     for _, plan in ipairs(ag.active_plans or {}) do
+      if plan.status == "REVIEW_REQUIRED" then return "DECIDING" end
+      if plan.status == "BLOCKED" or plan.status == "SUSPENDED" then return "BLOCKED" end
       if plan.status == "ACTIVE" then return "EXECUTING" end
     end
     -- Only a committed production receipt from this day demonstrates production.
@@ -309,7 +312,8 @@ function M.build_agent_view(world, agent_id, history_limit)
       regions = visible_regions,
       macro = visible_macro,
       active_decrees = Reports.tail(decrees, history_limit),
-      active_plans = Reports.tail(agent.active_plans or {}, history_limit)
+      active_plans = Reports.tail(agent.active_plans or {}, history_limit),
+      credit_positions = (agent_id=='commercial_bank' or agent_id=='private_enterprise') and require('world.credit').positions(world,agent_id) or nil
     },
     confirmed_deltas = confirmed_deltas,
     total_confirmed_deltas = total,
@@ -360,6 +364,7 @@ function M.build_snapshot(world)
 
   return {
     tick = world.tick,
+    revision = world.revision or 0,
     date = world.date,
     tick_unit = world.tick_unit,
     paused = world.paused,

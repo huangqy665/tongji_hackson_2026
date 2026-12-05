@@ -7,7 +7,7 @@ local function event(world,prop,kind,sender,receiver)
  world.events[#world.events+1]={id='proposal_event_'..(#world.events+1),tick=world.tick,
    type=kind,sender=sender,receiver=receiver,proposal_id=prop.id,decree_id=prop.decree_id,
    expiry_tick=prop.expiry_tick,payload={status=prop.status,amount=prop.payload.amount,counter_amount=prop.payload.counter_amount}}
- if world.agents[receiver] then world.pending_wakeups[receiver]=true end
+ require('world.events').wake(world,receiver)
 end
 local function amount(v) return V.number(v) and math.abs(v*100-math.floor(v*100+0.5))<0.000001 end
 

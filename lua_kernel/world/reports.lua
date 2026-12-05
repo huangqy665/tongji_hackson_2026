@@ -99,6 +99,29 @@ function M.recent(w,id,n)
   for i=math.max(1,#a-n+1),#a do out[#out+1]=M.entry(w,a[i],id) end
   return out,#a
 end
+-- Cursor is the last scanned authoritative ledger index, not a capped tail size.
+-- Filtering is applied on every page, so pagination cannot expand visibility.
+function M.agent_ledger_page(w,id,tick,cursor,limit)
+  if id~='player_leader' and not w.agents[id] then return {ok=false,reason='unknown_agent'} end
+  if type(tick)~='number' or tick~=tick or tick<0 or tick%1~=0 then return {ok=false,reason='invalid_tick'} end
+  cursor=tonumber(cursor) or 0; limit=tonumber(limit) or 100
+  if cursor~=cursor or cursor<0 or cursor%1~=0 or cursor>#w.ledger.entries then return {ok=false,reason='invalid_ledger_cursor'} end
+  if limit~=limit then limit=100 end
+  limit=math.floor(math.max(1,math.min(1000,limit)))
+  local rows,total,last,has_more={},0,cursor,false
+  for i,e in ipairs(w.ledger.entries) do
+    local row=e.tick==tick and M.entry(w,e,id) or nil
+    if row then total=total+1 end
+    if i>cursor then
+      if #rows<limit then
+        last=i
+        if row then rows[#rows+1]=row end
+      elseif row then has_more=true end
+    end
+  end
+  if not has_more then last=#w.ledger.entries end
+  return {ok=true,agent_id=id,tick=tick,entries=rows,next_cursor=last,has_more=has_more,total_entries=total}
+end
 function M.player_report(w, opts)
   opts=opts or {}; local c=index(w); local years={}
   for y=1,10 do if c.years[y] then years[#years+1]=copy(c.years[y]) end end

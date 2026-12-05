@@ -11,7 +11,7 @@ M.relation_actions = {
  appointment={admin_execution=true}, supervision={info_report=true,admin_execution=true},
  coordination={info_report=true,contract_org=true}, approval={budget_allocation=true,admin_execution=true,info_report=true,central_arbitration=true},
  funding={budget_allocation=true,resource_transfer=true,produce_invest=true}, reporting={info_report=true,contract_org=true},
- ownership={produce_invest=true,info_report=true}, employment={contract_org=true}, contract={contract_org=true,resource_transfer=true},
+ ownership={produce_invest=true,info_report=true}, employment={contract_org=true}, contract={contract_org=true,resource_transfer=true,loan=true,loan_repayment=true},
  trade={resource_transfer=true,contract_org=true}, membership={info_report=true}, consultation={info_report=true,contract_org=true}
 }
 function M.validate_grant(world,g)
@@ -80,7 +80,7 @@ end
 
 -- 检查主体是否具备某项动作权限（基于配置化的职务权限 + 权限边）
 function M.check_permission(world, actor_id, action_type, target_id)
-  local registered = {produce_invest=true,resource_transfer=true,budget_allocation=true,contract_org=true,admin_execution=true,info_report=true,central_arbitration=true}
+  local registered = {produce_invest=true,resource_transfer=true,budget_allocation=true,contract_org=true,admin_execution=true,info_report=true,central_arbitration=true,loan=true,loan_repayment=true,plan_review=true}
   if not registered[action_type] then return false,'unsupported_action' end
   if target_id and target_id~='world' and not world.agents[target_id] and not world.regions[target_id] and not world.accounts[target_id] then return false,'unknown_target' end
   if actor_id == "player_leader" then
@@ -222,6 +222,7 @@ local function scoped_fiscal_spend(world, scope, action_payload)
   end
   return total
 end
+M.scoped_fiscal_spend = scoped_fiscal_spend
 
 function M.check_hard_constraints(world, action_payload)
   for _, decree in ipairs(world.decrees.list) do

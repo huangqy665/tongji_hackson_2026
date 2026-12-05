@@ -1,11 +1,12 @@
 (() => {
   const FONT = '"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif';
   const state = {
-    sessionId: null, lastTick: null, days: [], months: [], snapshot: null,
+    sessionId: null, lastTick: null, lastRevision: null, reportRevision: null, days: [], months: [], snapshot: null,
     selectedMonth: null, evidenceOpen: false, evidenceCache: {}, renderedEvidenceKey: null, renderedEvidenceRec: null,
     statusText: '', isError: false, loading: false, lastTrigger: null
   };
   let seq = 0, inflight = null, refreshTimer = null, chartsReady = null, refreshPending = false;
+  const evidenceRequests = new Map();
 
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const hasCharts = () => !!(window.ReportCharts && ['treasury', 'months', 'regions', 'evidence'].every((k) => typeof window.ReportCharts[k] === 'function'));
@@ -96,6 +97,8 @@
       state.renderedEvidenceRec = null;
       state.snapshot = null;
       state.lastTick = null;
+      state.lastRevision = null;
+      state.reportRevision = null;
       evidenceEl.hidden = true;
     }
     state.sessionId = newSid;
@@ -124,6 +127,7 @@
         if (mySeq !== seq) return;
         if (data?.session_id && state.sessionId && data.session_id !== state.sessionId) return;
         if (!state.sessionId && data?.session_id) state.sessionId = data.session_id;
+        state.reportRevision = data.revision ?? null;
         state.days = Array.isArray(data.days) ? [...data.days].sort((a, b) => (Number(a.tick) || 0) - (Number(b.tick) || 0)) : [];
         state.months = Array.isArray(data.months) ? [...data.months].sort((a, b) => (Number(a.month_index) || 0) - (Number(b.month_index) || 0)) : [];
         state.isError = false;
@@ -139,7 +143,8 @@
           render();
           // The clock may have advanced and then paused while this response was in flight.
           const needsLatestDay = refreshPending && dlg.open && state.selectedMonth === null &&
-            !state.isError && state.lastTick > (state.days.at(-1)?.tick ?? -1);
+            !state.isError && (state.lastTick > (state.days.at(-1)?.tick ?? -1) ||
+              (state.lastRevision !== null && state.lastRevision > (state.reportRevision ?? -1)));
           refreshPending = false;
           if (needsLatestDay) loadReports();
         }
@@ -158,20 +163,28 @@
     const activeSid = state.sessionId || '';
     const key = `${activeSid}:${mIdx}`;
     if (state.evidenceCache[key]) { renderEvidence(state.evidenceCache[key], key); return; }
+    if (evidenceRequests.has(key)) return evidenceRequests.get(key);
     evidenceEl.hidden = false;
     state.renderedEvidenceKey = null;
     state.renderedEvidenceRec = null;
     evidenceEl.innerHTML = '<h3>财政部月结账目核对</h3><p>正在读取月结当日的可见账目…</p>';
+    const task = (async () => {
+    let response;
     try {
       const rec = await fetchJson(`/api/reports/${encodeURIComponent(mIdx)}/evidence`);
       if ((state.sessionId || '') !== activeSid) return;
       if (rec?.session_id && state.sessionId && rec.session_id !== state.sessionId) return;
-      state.evidenceCache[key] = rec || { available: false };
+      response = rec || { available: false };
+      // Only successful immutable evidence is cached. Transient errors remain retryable.
+      if (response.available !== false) state.evidenceCache[key] = response;
     } catch (err) {
       if ((state.sessionId || '') !== activeSid) return;
-      state.evidenceCache[key] = { available: false, _err: err?.message || '无法读取月结账目' };
+      response = { available: false, _err: err?.message || '无法读取月结账目' };
     }
-    if ((state.sessionId || '') === activeSid && targetEvidenceMonth() === mIdx && state.evidenceOpen) renderEvidence(state.evidenceCache[key], key);
+    if ((state.sessionId || '') === activeSid && targetEvidenceMonth() === mIdx && state.evidenceOpen) renderEvidence(response, key);
+    })();
+    evidenceRequests.set(key, task);
+    try { await task; } finally { evidenceRequests.delete(key); }
   }
 
   function syncMonthSelect() {
@@ -199,7 +212,7 @@
     const mIdx = targetEvidenceMonth();
     const scopeNote = '<p>这里列出月结当日财政部有权查看的已入账记录。</p>';
     if (!rec || rec.available === false) {
-      evidenceEl.innerHTML = `<h3>第 ${esc(mIdx)} 月财政部账目核对</h3>${scopeNote}<p>${esc(rec?._err || '该期凭据读取失败。')}</p>`;
+      evidenceEl.innerHTML = `<h3>第 ${esc(mIdx)} 月财政部账目核对</h3>${scopeNote}<p>${esc(rec?._err || '该期凭据读取失败。')}</p><button type="button" class="rep-btn" data-retry-evidence>重试读取</button>`;
       state.renderedEvidenceKey = key;
       state.renderedEvidenceRec = rec;
       return;
@@ -277,6 +290,7 @@
   }
 
   document.addEventListener('click', (e) => {
+    if (e.target.closest('[data-retry-evidence]')) { loadEvidence(targetEvidenceMonth()); return; }
     const btn = e.target.closest('[data-open-report]');
     if (!btn) return;
     state.lastTrigger = btn;
@@ -312,6 +326,9 @@
       ? detail.tick
       : (detail.snapshot && typeof detail.snapshot.tick === 'number' && Number.isFinite(detail.snapshot.tick) ? detail.snapshot.tick : null);
     const tickChanged = tickVal !== null && tickVal !== state.lastTick;
+    const revision = detail.snapshot?.revision ?? null;
+    const revisionChanged = revision !== null && revision !== state.lastRevision;
+    state.lastRevision = revision;
     if (tickVal !== null) state.lastTick = tickVal;
     if (sidChanged && dlg.open) {
       if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
@@ -319,7 +336,7 @@
       loadReports({ force: true });
       return;
     }
-    if (dlg.open && state.selectedMonth === null && tickChanged && !refreshTimer) {
+    if (dlg.open && state.selectedMonth === null && (tickChanged || revisionChanged) && !refreshTimer) {
       refreshTimer = setTimeout(() => { refreshTimer = null; if (dlg.open) loadReports(); }, 120);
     }
   });

@@ -39,6 +39,7 @@ dl{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8p
 @media(max-width:980px){.cols{grid-template-columns:minmax(0,1fr)}.ctl{margin-left:0}.top nav a{padding:12px 14px}.metrics div:first-child{border-left:0;padding-left:0}}
 @media(max-width:520px){.wrap{padding:0 12px}.panel,#decreeDock{padding:14px}.metrics div{padding:0 12px}.metrics b{font-size:21px}.ev li{grid-template-columns:54px 1fr}}
 @media(min-width:900px){.grp.administrative{grid-column:span 2}}@media(min-width:981px){.pane{position:sticky;top:8px;max-height:calc(100vh - 16px);overflow:auto}}
+.runtime-status{margin:12px 0 6px;padding:10px 14px;border:1px solid var(--line);background:var(--paper)}.runtime-log{margin-bottom:12px}.runtime-log summary{cursor:pointer;color:var(--green)}.runtime-log article{border-bottom:1px solid var(--line);padding:8px 0;font-size:13px}.runtime-error{color:#a03a2c;font-weight:700}
 </style>
 </head>
 <body>
@@ -47,6 +48,7 @@ dl{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8p
 <nav><a href="#home" id="t-home">国家态势</a><a href="#org" id="t-org">机构关系</a></nav>
 <div class="ctl"><span id="run"></span><span id="date"></span><button type="button" id="bPause">暂停</button><span class="spd-wrap"><button type="button" id="bSlow" aria-label="降低速度">－</button><span id="spd">当前 1×</span><button type="button" id="bFast" aria-label="提高速度">＋</button></span><button type="button" id="bReset">重开</button></div>
 </header>
+<section class="wrap"><div id="decisionRuntime" class="runtime-status" role="status">正在连接决策进程…</div><details class="runtime-log"><summary>最近主体决策 · 来源与执行回执</summary><div id="decisionHistory"></div></details></section>
 <main class="wrap" id="home">
 <div class="hd"><div><div class="kick">中央政务厅</div><h1>国家态势总览</h1><small class="sub mu"></small></div><div class="metrics"></div></div>
 <div class="cols">
@@ -78,16 +80,18 @@ const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=(n,d=1)=>typeof n==='number'&&isFinite(n)?n.toLocaleString('zh-CN',{maximumFractionDigits:d}):'—',pct=n=>typeof n==='number'?fmt(n*100)+'%':'—';
 const GRP={central_political:'中央政治',administrative:'行政管理',supervision_stats:'监督统计',local_gov:'地方治理',economic_org:'经济组织',social_class:'社会阶层'};
-const ST={IDLE:['空闲','#9a978a'],DECIDING:['决策中','#c08a2e'],WAITING_APPROVAL:['待审批','#a63d2f'],PENDING_EXECUTION:['待执行','#4a6f8a'],EXECUTING:['执行中','#3c7a52']};
+const ST={IDLE:['空闲','#9a978a'],DECIDING:['决策中','#c08a2e'],WAITING_APPROVAL:['待审批','#a63d2f'],PENDING_EXECUTION:['待执行','#4a6f8a'],EXECUTING:['执行中','#3c7a52'],REVIEW_REQUIRED:['待复核','#c08a2e'],BLOCKED:['执行受阻','#a63d2f'],STOPPED:['已停止','#9a978a']};
 const DS={draft:'待确认',queued:'已排队',active:'生效中',expired:'已到期',repealed:'已废止'};
 const LBL={name:'名称',population:'人口',satisfaction:'满意度',food_shortage:'粮食短缺',inventory:'库存',production_goods:'生产物资',survival_goods:'生存物资',accounts:'账户',regions:'地区',macro:'国家指标',active_decrees:'生效政令',active_plans:'生效计划',confirmed_deltas:'已记账变动',execution_results:'执行记录',clearance:'权限等级',treasury_balance:'财政账面（存量）',treasury_locked:'已预留（锁定未付）',treasury_available:'可用财政（可新批）',gdp:'GDP',tax_rate:'税率',price_index:'物价指数',employment_rate:'就业率',industrial_output:'工业日产出',agricultural_output:'农业日产出',avg_satisfaction:'平均满意度'};
 const CORR_KEYS=['ledger_id','proposal_id','plan_id','reservation_id','approval_ledger_id','decree_id'];
 const CORR_LBL={ledger_id:'账目编号',proposal_id:'提案编号',plan_id:'计划编号',reservation_id:'预留编号',approval_ledger_id:'核定账目编号',decree_id:'政令编号'};
-Object.assign(LBL,CORR_LBL,{tick:'游戏日',resource_delta:'资源变动',money:'资金'});
+Object.assign(LBL,CORR_LBL,{context:'主体职责与记忆',decision_history:'实际决策回执',credit_positions:'贷款头寸',pending_proposals:'待处理提案',status:'状态',reason:'选择依据',execution_reason:'执行回执',decision_source:'决策来源',model:'模型',responsibilities:'职责',objectives:'目标',memory:'记忆',inbox:'收到的消息',tick:'游戏日',resource_delta:'资源变动',money:'资金'});
 const ZONES=[{re:/工业/,c:'#8fa98a',x:54.5,y:29,p:'5 43,9 30,20 15,40 8,65 10,85 22,94 38,80 45,65 47,51 49,30 46'},{re:/农业/,c:'#dfc89a',x:27.5,y:67,p:'5 43,30 46,51 49,48 70,45 90,30 86,15 70,7 55'},{re:/商业|行政/,c:'#b3bf9d',x:66,y:62,p:'51 49,65 47,80 45,94 41,93 60,85 80,70 90,45 91,48 70'}];
 const poly=p=>p.split(',').map(t=>t.trim().split(' ').map(n=>n+'%').join(' ')).join(',');
 let S={snapshot:{},events:[],decrees:[]},AG={},AGT={},seq=0,applied=0,agentReqSeq=0,last='',cur='home',tt;
 let refreshAfterWrite=false;
+const retiredSessions=new Set();
+const commandId=()=>globalThis.crypto?.randomUUID?.()||`cmd-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 let speedSupported=false,curSpeed=1,busy=false,cmdQueue=Promise.resolve(),lastRegionId=null,selectedTx=null,lastEdgeSig='';
 const sel={z:null,agent:null},OPEN=new Set(['accounts']);
 const getSid=st=>(st&&st.session_id!=null)?String(st.session_id):'';
@@ -100,10 +104,11 @@ const findRegionById=id=>{const rs=S.snapshot.regions||[];return rs.find(r=>Stri
 const getRegionOffices=region=>{if(!region||region.id==null)return[];const ro=S.regional_offices||(S.snapshot&&S.snapshot.regional_offices);const raw=ro?ro[region.id]:null;const ids=Array.isArray(raw)?raw:[];const agList=S.snapshot.agents_status||[];const map=new Map(agList.map(a=>[a.id,a]));const seen=new Set(),out=[];for(const id of ids){if(typeof id!=='string'||!id||seen.has(id)||!map.has(id))continue;seen.add(id);out.push(map.get(id))}return out};
 const nm=id=>id==='player_leader'?'最高领导人（玩家）':((S.snapshot.agents_status||[]).find(a=>a.id===id)||{}).name||id;
 const say=t=>{const e=$('#toast');e.textContent=t;clearTimeout(tt);tt=setTimeout(()=>e.textContent='',4000)};
-async function api(u,m='GET',b){const r=await fetch(u,{method:m,headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined,cache:'no-store'});if(!r.ok)throw new Error(r.status+' '+(await r.text()).slice(0,80));return r.json()}
+async function api(u,m='GET',b){if(m==='POST')b={...b,...(getSid(S)?{session_id:getSid(S)}:{}),command_id:b?.command_id||commandId()};const r=await fetch(u,{method:m,headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined,cache:'no-store'});if(!r.ok)throw new Error(r.status+' '+(await r.text()).slice(0,160));return r.json()}
 const emit=st=>window.dispatchEvent(new CustomEvent('game-state',{detail:st}));
 function updateControls(){const paused=!!(S.snapshot&&S.snapshot.paused);$('#run').textContent=paused?'模拟已暂停':'模拟运行中';$('#bPause').textContent=paused?'▷ 继续':'暂停';$('#bPause').disabled=busy;const rBtn=$('#bReset');if(rBtn)rBtn.disabled=busy;const sBtn=$('#bSlow'),fBtn=$('#bFast'),spEl=$('#spd');if(!speedSupported){if(spEl)spEl.textContent='调速不可用';if(sBtn)sBtn.disabled=true;if(fBtn)fBtn.disabled=true}else{if(spEl)spEl.textContent=`当前 ${curSpeed}×`;if(sBtn)sBtn.disabled=busy||curSpeed<=1;if(fBtn)fBtn.disabled=busy||curSpeed>=5}}
 function enqueueCmd(fn){
+  if(!getSid(S)){say('正在同步对局状态，请稍候');return Promise.resolve()}
   cmdQueue=cmdQueue.then(async()=>{
     busy=true;
     applied=++seq;
@@ -342,10 +347,29 @@ function renderDeltasDetail(D, agentId) {
   root.appendChild(listEl);
   return root.outerHTML;
 }
-async function loadAgent(){const id=sel.agent,t=S.snapshot.tick,sid=getSid(S);if(!id||id==='player_leader'){pane();return}if(AG[id]&&AG[id]._sid===sid&&AGT[id]===t){pane();return}const mySeq=++agentReqSeq;AGT[id]=t;try{const data=await api('/api/agents/'+encodeURIComponent(id));if(mySeq!==agentReqSeq||sel.agent!==id||getSid(S)!==sid)return;AG[id]=Object.assign({},data,{_sid:sid})}catch(e){if(mySeq!==agentReqSeq||sel.agent!==id||getSid(S)!==sid)return;AG[id]={err:'读取失败：'+e.message,_sid:sid}}if(sel.agent===id&&getSid(S)===sid)pane()}
+async function loadAgent(){
+ const id=sel.agent,t=S.snapshot.tick,sid=getSid(S),revision=S.snapshot.revision??S.snapshot.decree_version??t,version=`${t}:${revision}`;
+ if(!id||id==='player_leader'){pane();return}
+ if(AG[id]&&AG[id]._sid===sid&&AGT[id]===version&&!AG[id].err){pane();return}
+ const mySeq=++agentReqSeq;AGT[id]=version;
+ try{
+  const data=await api('/api/agents/'+encodeURIComponent(id));
+  if(mySeq!==agentReqSeq||sel.agent!==id||getSid(S)!==sid||(data.session_id&&data.session_id!==sid))return;
+  AG[id]={...data,_sid:sid};AGT[id]=`${data.tick??t}:${data.revision??revision}`;
+ }catch(e){if(mySeq!==agentReqSeq||sel.agent!==id||getSid(S)!==sid)return;AG[id]={err:'读取失败：'+e.message,_sid:sid}}
+ if(sel.agent===id&&getSid(S)===sid)pane();
+}
+function renderRuntime(){
+ const runtime=S.decision_runtime||{},recent=runtime.recent_decisions||[];
+ const mode=runtime.mode==='jev'?'Jev 模式（单候选可能由本地规则直接选择）':'本地策略模式 · 未调用 Jev';
+ const status={ready:'已连接',starting:'启动中',error:'不可用',closed:'已关闭',not_started:'未启动'};
+ setHTML($('#decisionRuntime'),`<b>${esc(mode)}</b> · 决策进程${esc(status[runtime.worker_status]||runtime.worker_status||'等待连接')} · 在途 ${runtime.in_flight||0} · 待调度 ${runtime.pending||0} · 暂停队列 ${runtime.queued||0}${runtime.last_error?`<div class="runtime-error">${esc(runtime.last_error)}</div>`:''}`);
+ const outcome={blocked:'无合法动作',committed:'已提交 Lua',queued:'暂停排队',rejected:'Lua 驳回',failed:'决策失败',timeout:'决策超时'};
+ setHTML($('#decisionHistory'),[...recent].reverse().slice(0,12).map(d=>`<article><b>${esc(nm(d.agent_id))}</b> · 第 ${esc(d.tick)} 日 · ${esc(outcome[d.status]||d.status)}<br>${esc(d.label||d.candidate_id||'未选出动作')}<br><small>来源：${d.decision_source==='jev'?'Jev':d.decision_source==='lua_rules'?'Lua 约束校验':'本地策略'} · 模型：${esc(d.model||'—')} · 请求：${esc(d.request_id)}<br>依据：${esc(d.reason||'暂无')} ${d.error?`· 错误：${esc(d.error)}`:''}${d.execution_reason&&d.execution_reason!=='ok'?`· 执行：${esc(d.execution_reason)}`:''}</small></article>`).join('')||'<p class="mu">主体被唤醒后，实际决策与 Lua 回执会显示在这里。</p>');
+}
 function pane(){const id=sel.agent,el=$('#pane'),s=S.snapshot||{};const prevReg=lastRegionId!=null?findRegionById(lastRegionId):(sel.z!=null?rg(sel.z):null);const backBtn=(cur==='org'&&(lastRegionId!=null||sel.z!=null))?`<button type="button" class="back-reg" data-back-region="1">← 返回此前选中地区${prevReg?`（${esc(prevReg.name)}）`:''}</button>`:'';if(!id)return setHTML(el,backBtn+'<h2>主体详情</h2><p class="mu">点击关系图中的任一主体，查看其可见状态、已记账变动与执行记录。</p>');
- const a=(s.agents_status||[]).find(x=>x.id===id),D=AG[id],es=(s.message_links||[]).filter(l=>l.from===id||l.to===id),vs=D&&!D.err?Object.entries(D.visible_state||{}).concat([['execution_results',D.execution_results]]):[];
- setHTML(el,backBtn+`<h2>${esc(nm(id))}</h2><p class="mu">${a?`${GRP[a.system_group]||'其他'} · ${(ST[a.state]||[a.state])[0]} · ${a.active?'已激活':'未激活'}`:'玩家'}</p><h3>最近互动 ${es.length}</h3>`+(es.length?`<ul class="ls">${es.map(l=>`<li>${l.from===id?'→ '+esc(nm(l.to)):'← '+esc(nm(l.from))}：${esc(l.label)}</li>`).join('')}</ul>`:'<p class="mu">暂无</p>')+(D&&D.err?`<p class="mu">${esc(D.err)}</p>`:D?`<div class="mu">权限等级 ${kv(D.clearance)}</div>`+vs.map(([k,v])=>`<details data-k="${esc(k)}"${OPEN.has(k)?' open':''}><summary>${esc(LBL[k]||k)}</summary>${kv(v)}</details>`).join('')+`<details data-k="confirmed_deltas"${OPEN.has('confirmed_deltas')?' open':''}><summary>${esc(LBL.confirmed_deltas)}</summary>${renderDeltasDetail(D,id)}</details>`:a?'<p class="mu">读取中…</p>':''))}
+ const a=(s.agents_status||[]).find(x=>x.id===id),D=AG[id],es=(s.message_links||[]).filter(l=>l.from===id||l.to===id),vs=D&&!D.err?Object.entries(D.visible_state||{}).concat([['context',D.context],['execution_results',D.execution_results],['decision_history',D.decision_history]]):[];
+ setHTML(el,backBtn+`<h2>${esc(nm(id))}</h2>${a?`<button type="button" class="reg-chip" data-wake-agent="${esc(id)}">${a.active?'重新评估当前任务':'激活并评估任务'}</button>`:''}<p class="mu">${a?`${GRP[a.system_group]||'其他'} · ${(ST[a.state]||[a.state])[0]} · ${a.active?'已激活':'未激活'}`:'玩家'}</p><h3>最近互动 ${es.length}</h3>`+(es.length?`<ul class="ls">${es.map(l=>`<li>${l.from===id?'→ '+esc(nm(l.to)):'← '+esc(nm(l.from))}：${esc(l.label)}</li>`).join('')}</ul>`:'<p class="mu">暂无</p>')+(D&&D.err?`<p class="mu">${esc(D.err)}</p>`:D?`<div class="mu">权限等级 ${kv(D.clearance)}</div>`+vs.map(([k,v])=>`<details data-k="${esc(k)}"${OPEN.has(k)?' open':''}><summary>${esc(LBL[k]||k)}</summary>${kv(v)}</details>`).join('')+`<details data-k="confirmed_deltas"${OPEN.has('confirmed_deltas')?' open':''}><summary>${esc(LBL.confirmed_deltas)}</summary>${renderDeltasDetail(D,id)}</details>`:a?'<p class="mu">读取中…</p>':''))}
 function edgeSig(){const c=$('#chart'),o=$('#org');if(!c||!o||o.hidden||!c.offsetWidth)return 'hidden';const cr=c.getBoundingClientRect();const lSig=((S.snapshot&&S.snapshot.message_links)||[]).map(l=>`${l.from}|${l.to}|${l.label}`).join(';');const nIds=[...c.querySelectorAll('[data-id]')].map(el=>el.dataset.id).join(',');return`${Math.round(cr.width)}x${Math.round(cr.height)}|sel:${sel.agent||''}|L:${lSig}|N:${nIds}`}
 function drawEdges(force=false){const c=$('#chart'),o=$('#org');if(!c||!o||o.hidden||!c.offsetWidth){lastEdgeSig='';return}const sig=edgeSig();if(!force&&sig===lastEdgeSig)return;lastEdgeSig=sig;const cr=c.getBoundingClientRect(),cnt={},seen=new Set();let h='';$('#edges').setAttribute('viewBox',`0 0 ${cr.width} ${cr.height}`);
  const R=id=>{const e=c.querySelector(`[data-id="${CSS.escape(id)}"]`);if(!e)return null;const r=e.getBoundingClientRect();return{x:r.left-cr.left+r.width/2,y:r.top-cr.top+r.height/2,w:r.width/2+3,h:r.height/2+3}};
@@ -356,7 +380,7 @@ function drawEdges(force=false){const c=$('#chart'),o=$('#org');if(!c||!o||o.hid
  $('#eg').innerHTML=h}
 function formatDecreeBadge(d,paused){if(d.status==='queued')return paused?'已排队 · 待恢复后确认生效':'已排队 · 待确认生效';if(d.status==='active'){const eff=d.effective_tick!=null?`（第${esc(d.effective_tick)}日生效）`:'';return`政令已生效${eff} · 部门执行见机构记录`}return DS[d.status]||esc(d.status)}
 function render(){const s=S.snapshot||{},m=s.macro||{},ag=s.agents_status||[],ln=s.message_links||[],dc=S.decrees||[],rs=s.regions||[],zr=zoneRegions(rs),paused=!!s.paused;
- $('#date').textContent=`${s.date??'—'} · 已运行 ${s.tick??'—'} 日`;updateControls();
+ renderRuntime();$('#date').textContent=`${s.date??'—'} · 已运行 ${s.tick??'—'} 日`;updateControls();
  $$('.sub').forEach(e=>e.textContent=`${ag.length} 个主体 · ${ag.filter(a=>a.active).length} 个已激活 · ${ln.length} 条互动`);
  const big=[['可用财政（可新批）',fmt(m.treasury_available,2)],['工业日产出',fmt(m.industrial_output,2)],['就业率',pct(m.employment_rate)]],sm=[['财政账面（存量）',fmt(m.treasury_balance,2)],['已预留（锁定未付）',fmt(m.treasury_locked,2)],['GDP',fmt(m.gdp,2)],['农业日产出',fmt(m.agricultural_output,2)],['税率',pct(m.tax_rate)],['物价指数',fmt(m.price_index,2)],['粮食短缺',fmt(m.food_shortage,2)],['平均满意度',fmt(m.avg_satisfaction,2)]];
  const mh=big.map(([k,v])=>`<div><span>${k}</span><b>${v}</b></div>`).join('')+`<details data-k="metrics_more"${OPEN.has('metrics_more')?' open':''}><summary>更多指标（${sm.length}）</summary>`+sm.map(([k,v])=>`<div class="s"><span>${k}</span><b>${v}</b></div>`).join('')+'</details>';$$('.metrics').forEach(e=>setHTML(e,mh));
@@ -383,11 +407,27 @@ async function refreshState(force=false){
     apply(st,force);
   }catch(e){if(request>=applied&&(force||!last))say('内核连接失败：'+e.message)}
 }
-function apply(st,force){const prevSid=getSid(S),nextSid=getSid(st);if(nextSid!==prevSid){AG={};AGT={};selectedTx=null;lastRegionId=null;sel.z=null;sel.agent=null;agentReqSeq++}if((st.snapshot||{}).tick<(S.snapshot||{}).tick){AG={};AGT={};selectedTx=null}const sp=getSp(st);if(typeof sp==='number'){speedSupported=true;curSpeed=Math.min(5,Math.max(1,Math.round(sp)))}else{speedSupported=false}const j=JSON.stringify(st),ch=j!==last;last=j;S=st;if(ch||force){render();emit(st);loadAgent()}}
+function apply(st,force=false){
+ if(!st||!st.snapshot||!Number.isInteger(st.snapshot.tick))return false;
+ const prevSid=getSid(S),nextSid=getSid(st),same=prevSid&&prevSid===nextSid;
+ if(nextSid&&retiredSessions.has(nextSid))return false;
+ if(same){
+  if(st.snapshot.tick<(S.snapshot.tick??-1))return false;
+  if(Number.isFinite(st.snapshot.revision)&&Number.isFinite(S.snapshot.revision)&&st.snapshot.revision<S.snapshot.revision)return false;
+  if(Number.isFinite(st.state_sequence)&&Number.isFinite(S.state_sequence)&&st.state_sequence<S.state_sequence)return false;
+ }
+ if(nextSid!==prevSid){if(prevSid)retiredSessions.add(prevSid);AG={};AGT={};selectedTx=null;lastRegionId=null;sel.z=null;sel.agent=null;agentReqSeq++}
+ const sp=getSp(st);if(typeof sp==='number'){speedSupported=true;curSpeed=Math.min(5,Math.max(1,Math.round(sp)))}else{speedSupported=false}
+ const j=JSON.stringify(st),changed=j!==last;last=j;S=st;
+ if(changed||force){render();emit(st);loadAgent()}return true;
+}
+// All transport inputs enter here; game-state is an internal notification after acceptance.
+window.acceptGameState=apply;
+addEventListener('game-state-input',event=>apply(event.detail));
 function route(){const h=location.hash;if(h==='#org')cur='org';else if(h==='#home'||h==='')cur='home';
  ['home','org'].forEach(k=>{$('#'+k).hidden=cur!==k;const t=$('#t-'+k);cur===k?t.setAttribute('aria-current','page'):t.removeAttribute('aria-current')});$('#crumb').textContent=cur==='home'?'国家态势':'机构关系';const dk=$('#decreeDock'),dh=$(cur==='home'?'#dockHome':'#dockOrg');if(dk.parentNode!==dh)dh.appendChild(dk);$('#dockOrg').hidden=cur==='home';if(cur==='org')drawEdges()}
 $('#map').insertAdjacentHTML('beforeend',ZONES.map((z,i)=>`<button type="button" class="zone" data-z="${i}" style="clip-path:polygon(${poly(z.p)})"></button>`).join(''));
-document.addEventListener('click',e=>{const backReg=e.target.closest('[data-back-region]');if(backReg){const rs=S.snapshot.regions||[];if(lastRegionId!=null){const idx=rs.findIndex(r=>String(r.id)===String(lastRegionId));if(idx>=0){const zr=zoneRegions(rs),zIdx=zr.findIndex(ri=>ri===idx);sel.z=zIdx>=0?zIdx:sel.z}}location.hash='#home';route();render();return}const regOff=e.target.closest('[data-open-region-agent]');if(regOff){const aid=regOff.dataset.openRegionAgent,rid=regOff.dataset.regionId;if(rid!=null&&rid!==''){lastRegionId=rid;const rs=S.snapshot.regions||[],idx=rs.findIndex(r=>String(r.id)===String(rid));if(idx>=0){const zr=zoneRegions(rs),zIdx=zr.findIndex(ri=>ri===idx);if(zIdx>=0)sel.z=zIdx}}sel.agent=aid;selectedTx=null;location.hash='#org';route();render();loadAgent();return}const txBtn=e.target.closest('[data-tx-idx]');if(txBtn&&sel.agent){const idx=Number(txBtn.dataset.txIdx),lid=txBtn.dataset.txLid||'',D=AG[sel.agent],deltas=(D&&Array.isArray(D.confirmed_deltas))?D.confirmed_deltas:[];if(deltas[idx]){selectedTx={agentId:sel.agent,index:idx,ledgerId:lid};pane()}return}const z=e.target.closest('[data-z]'),n=e.target.closest('[data-id]');if(z&&!z.disabled){sel.z=+z.dataset.z;const r=rg(sel.z);if(r&&r.id!=null)lastRegionId=r.id;render()}else if(n){sel.agent=n.dataset.id;selectedTx=null;if(n.dataset.go)location.hash='#org';route();render();loadAgent()}});
+document.addEventListener('click',e=>{const wake=e.target.closest('[data-wake-agent]');if(wake){enqueueCmd(async()=>apply(await api('/api/agents/'+encodeURIComponent(wake.dataset.wakeAgent)+'/wake','POST',{}),true));return}const backReg=e.target.closest('[data-back-region]');if(backReg){const rs=S.snapshot.regions||[];if(lastRegionId!=null){const idx=rs.findIndex(r=>String(r.id)===String(lastRegionId));if(idx>=0){const zr=zoneRegions(rs),zIdx=zr.findIndex(ri=>ri===idx);sel.z=zIdx>=0?zIdx:sel.z}}location.hash='#home';route();render();return}const regOff=e.target.closest('[data-open-region-agent]');if(regOff){const aid=regOff.dataset.openRegionAgent,rid=regOff.dataset.regionId;if(rid!=null&&rid!==''){lastRegionId=rid;const rs=S.snapshot.regions||[],idx=rs.findIndex(r=>String(r.id)===String(rid));if(idx>=0){const zr=zoneRegions(rs),zIdx=zr.findIndex(ri=>ri===idx);if(zIdx>=0)sel.z=zIdx}}sel.agent=aid;selectedTx=null;location.hash='#org';route();render();loadAgent();return}const txBtn=e.target.closest('[data-tx-idx]');if(txBtn&&sel.agent){const idx=Number(txBtn.dataset.txIdx),lid=txBtn.dataset.txLid||'',D=AG[sel.agent],deltas=(D&&Array.isArray(D.confirmed_deltas))?D.confirmed_deltas:[];if(deltas[idx]){selectedTx={agentId:sel.agent,index:idx,ledgerId:lid};pane()}return}const z=e.target.closest('[data-z]'),n=e.target.closest('[data-id]');if(z&&!z.disabled){sel.z=+z.dataset.z;const r=rg(sel.z);if(r&&r.id!=null)lastRegionId=r.id;render()}else if(n){sel.agent=n.dataset.id;selectedTx=null;if(n.dataset.go)location.hash='#org';route();render();loadAgent()}});
 document.addEventListener('keydown',e=>{if(e.defaultPrevented)return;if(e.isComposing||e.keyCode===229)return;if(e.altKey||e.ctrlKey||e.metaKey)return;if(document.querySelector('dialog[open]'))return;const t=e.target;if(!t||!(t instanceof Element))return;if(t.closest('input,textarea,select,[contenteditable],[contenteditable="true"],[contenteditable=""]'))return;if(t.closest('button,a[href],summary,[role="button"]'))return;if(e.code==='Space'||e.key===' '){e.preventDefault();togglePause();return}if(e.key==='+'||e.key==='='||e.code==='NumpadAdd'){e.preventDefault();changeSpeed(1);return}if(e.key==='-'||e.code==='NumpadSubtract'){e.preventDefault();changeSpeed(-1);return}});
 document.addEventListener('toggle',e=>{const k=e.target.dataset&&e.target.dataset.k;if(k)e.target.open?OPEN.add(k):OPEN.delete(k)},true);
 $('#bPause').onclick=()=>togglePause();
@@ -399,6 +439,7 @@ addEventListener('game-refresh',()=>refreshState(true));
 addEventListener('load',()=>last&&emit(S));
 new ResizeObserver(()=>{if(cur==='org')drawEdges()}).observe($('#chart'));
 route();render();refreshState(true);setInterval(()=>{if(!document.hidden)refreshState()},2500);
+if(typeof EventSource==='function'){const stream=new EventSource('/api/stream');stream.addEventListener('state',event=>{try{apply(JSON.parse(event.data))}catch(e){say('状态推送读取失败：'+e.message)}});addEventListener('beforeunload',()=>stream.close())}
 </script>
 </body>
 </html>

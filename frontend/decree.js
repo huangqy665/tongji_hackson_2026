@@ -77,9 +77,10 @@
       }
       checkStale();
     }
-    const payload = (!M.legacy && M.sid && body && typeof body === 'object' && !Object.prototype.hasOwnProperty.call(body, 'session_id'))
+    const basePayload = (!M.legacy && M.sid && body && typeof body === 'object' && !Object.prototype.hasOwnProperty.call(body, 'session_id'))
       ? { ...body, session_id: M.sid }
       : body;
+    const payload = { ...basePayload, command_id: globalThis.crypto?.randomUUID?.() || `decree-${Date.now()}-${Math.random().toString(36).slice(2)}` };
     const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     const j = await r.json().catch(() => ({}));
     checkStale();
@@ -184,7 +185,7 @@
   const drawForm = () => form.replaceChildren(...[...(M.draft ? drawDraft(M.draft) : drawCompose()), M.msg && h('p', { class: 'dd-msg ' + M.msg.k }, M.msg.s)].filter(Boolean));
   const drawRecs = () => recs.replaceChildren(h('div', { class: 'dd-l' }, '政令记录'), M.list.length
     ? h('ul', { class: 'dd-li' }, ...[...M.list].reverse().map(d => h('li', { class: 'dd-it' }, h('span', { class: 'dd-id' }, String(d.id)), h('span', { class: 'dd-tx', title: d.raw_text }, d.raw_text),
-      h('span', { class: 'dd-pill dd-s-' + d.status }, (STATUS[d.status] || d.status) + (d.status !== 'draft' && d.version ? ` v${d.version}` : '')))))
+      h('span', { class: 'dd-pill dd-s-' + d.status }, (STATUS[d.status] || d.status) + (d.status !== 'draft' && d.version ? ` v${d.version}` : '') + (d.error ? ` · ${d.error}` : '')))))
     : h('p', { class: 'dd-n' }, '尚无政令记录。'));
   const drawHead = () => {
     const cnt = s => M.list.filter(d => d.status === s).length;
