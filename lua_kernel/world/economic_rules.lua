@@ -32,7 +32,7 @@ function M.produce(w)
   for i,fid in ipairs(w.facility_order) do
     local f=w.facilities[fid]
     local reg=w.regions[f.region_id]
-    local scale=clamp(f.capacity/60,0,4)*require("world.event_runtime").factor(w,fid)
+    local scale=clamp(f.capacity/60,0,4)*require("world.event_runtime").factor(w,fid,true)
     local need=math.max(0,f.input_production_goods)*scale
     local ratio=clamp(reg.labor_effort or 1,0,1)*clamp(reg.economic_labor or 1,0,1)
     if need>0 then ratio=math.min(ratio,available(w,f.owner_id,'production_goods')/need) end

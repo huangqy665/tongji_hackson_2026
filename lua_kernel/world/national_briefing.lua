@@ -1,6 +1,7 @@
--- Public national projection. Producers cannot grant visibility with a label.
+-- Regional public projection; legacy section/command names remain stable.
 local M = {}
 local Authority = require('governance.authority')
+local Evidence = require('world.national_evidence')
 local function copy(v)
   if type(v)~='table' then return v end
   local r={}; for k,x in pairs(v) do r[k]=copy(x) end; return r
@@ -11,7 +12,27 @@ local function array(t)
 end
 local function state(w)
   w.national_briefing=w.national_briefing or {enabled=true,disabled_families={},seen={},accepted={},recipients={},last_incident={},cooldown_ticks=30}
-  return w.national_briefing
+  local s=w.national_briefing
+  s.admitted=s.admitted or {}; s.public_rows=s.public_rows or {}
+  return s
+end
+-- Organization jurisdiction is authoritative; row actor/region/wakes grant nothing.
+function M.in_scope(w,e,viewer)
+  if viewer=='player_leader' then return true end
+  if not (w.agents or {})[viewer] then return false end
+  local p=Authority.get_visibility_profile(w,viewer)
+  if p.macro_clearance=='central' then return true end
+  for _,rid in ipairs(p.regions or {}) do
+    for _,affected in ipairs(e.affected_regions or {}) do if rid==affected then return true end end
+  end
+  return false
+end
+function M.wakes(w,e,ids)
+  local out,seen={},{}
+  for _,id in ipairs(ids or {}) do
+    if not seen[id] and M.in_scope(w,e,id) then out[#out+1]=id; seen[id]=true end
+  end
+  return out
 end
 local governance={monthly_report=true,annual_budget=true,decree_activated=true,decree_effective=true,decree_expired=true}
 function M.governance(w,e)
@@ -23,29 +44,41 @@ function M.governance(w,e)
   return e.type=='monthly_report' or e.type=='annual_budget'
 end
 -- Proof is created only by the runtime's source-bound emitter, never by row labels.
-function M.register(w,e,wake_ids,proof)
-  local s=state(w); s.recipients[e.id]=copy(wake_ids or {})
-  if w.paused or not s.enabled or s.disabled_families[e.family] or not proof then return end
-  if not require('world.national_evidence').consume(proof,w,e) then return end
+function M.register(w,e,wake_ids,token)
+  local s=state(w)
+  if not Evidence.is_public(e.family) then s.recipients[e.id]=copy(wake_ids or {}); return end
+  local proof=token and Evidence.consume(token,w,e)
+  if not proof or w.paused or not s.enabled or s.disabled_families[e.family] then return end
   local key=e.family..'\0'..e.incident_id
-  local stage=proof.stage
   local seen=s.seen[key] or {}
-  if seen[stage] then return end
-  seen[stage]=true; s.seen[key]=seen
+  s.public_rows[e.id]=key
+  if seen[proof.stage] then return end
+  seen[proof.stage]=true; s.seen[key]=seen
   local out={}
-  for _,k in ipairs({'id','cursor','type','kind','family','incident_id','tick','date','summary','audience','affected_regions'}) do out[k]=copy(e[k]) end
+  for _,k in ipairs({'id','cursor','type','kind','family','title','incident_id','tick','date','summary',
+    'audience','affected_regions','scope','region_id'}) do out[k]=copy(e[k]) end
   out.status=proof.status; out.severity=proof.severity
   out.evidence=copy(proof.evidence); out.assessment=proof.assessment
-  if e.cause_event_id and s.accepted[e.cause_event_id] then out.cause_event_id=e.cause_event_id end
+  if e.cause_event_id and s.accepted[e.cause_event_id]
+    and s.accepted[e.cause_event_id].incident_id==e.incident_id then out.cause_event_id=e.cause_event_id end
   if e.ledger_id then
     for _,r in ipairs(w.ledger.entries) do
       if r.id==e.ledger_id and r.status=='COMMITTED' and r.visibility=='public' then out.ledger_id=r.id; break end
     end
   end
   s.accepted[e.id]=out
+  s.admitted[e.incident_id]=s.admitted[e.incident_id] or {}
+  s.admitted[e.incident_id][e.family]=true
 end
 function M.project(w,e,viewer)
   local s=state(w)
+  if Evidence.is_public(e.family) or s.public_rows[e.id] or s.accepted[e.id] then
+    local public=s.accepted[e.id]
+    if public and s.enabled and not s.disabled_families[public.family] and M.in_scope(w,public,viewer) then
+      return copy(public)
+    end
+    return nil
+  end
   if viewer=='player_leader' then
     if M.governance(w,e) then return copy(e) end
     return s.enabled and not s.disabled_families[e.family] and copy(s.accepted[e.id]) or nil
@@ -85,7 +118,10 @@ function M.report(w)
     local views=runtime.national_views(w) or {}
     for _,item in ipairs(views.action_items or {}) do
       local admitted=false
-      for _,e in ipairs(news) do if e.incident_id==item.case_id then admitted=true end end
+      local s=state(w)
+      for family in pairs(s.admitted[item.case_id] or {}) do
+        if s.enabled and not s.disabled_families[family] then admitted=true end
+      end
       if admitted and type(item.choices)=='table' then
         local choices={}
         for _,c in ipairs(item.choices) do
