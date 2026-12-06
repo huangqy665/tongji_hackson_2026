@@ -1,16 +1,11 @@
 -- Host calls step AFTER payroll/welfare/pressures and multiplies factor next shift.
 -- No money issuance, transfers, pressure edits, or production writes here.
-local L = require('ledger.ledger')
-local A = require('governance.authority')
 local copy = require('governance.validation').copy
 local M = {}
 local sectors = {
   {key='wage1',region='industrial',facility='fac_state_factory',payer='soe_enterprise',receiver='class_workers',due=12}
 }
-local choices={observe='观察：维持有限停工，等待原通道补薪或期限结束',
-  coordinate='工业区劳动协调协议：两班能力降至35%，再两班65%，随后恢复；不自动清欠'}
 local function no(s) return {ok=false,reason=s} end
-local function actor(a) return type(a)=='table' and a.id or a end
 local function enabled(w) return w.national_strike and w.national_strike.enabled~=false end
 function M.init(w)
   if not w.national_strike then
@@ -112,7 +107,6 @@ function M.factor(w,fid)
   if not enabled(w) or not c or c.status~='ACTIVE' then return 1 end
   local f=w.facilities[fid]
   if fid~=sectors[1].facility or not f or f.region_id~='industrial' or f.owner_id~='soe_enterprise' then return 1 end
-  if c.coordinated then return s.clock-c.coordinated<2 and 0.35 or 0.65 end
   return 0.5
 end
 function M.step(w,emit)
@@ -128,8 +122,8 @@ function M.step(w,emit)
     if s.clock>=c.ends or c.good>=2 then
       c.status='RECOVERED'; s.cooldown=s.clock+30; s.bad=0
       publish(w,c,'strike_recovered',c.good>=2 and
-        '原补薪通道已实际清偿工业区本案欠薪，连续两期核验后下一班恢复；其他压力仍独立生效。' or
-        '有限停工或工业区协调期限已完成，下一班能力恢复；未付工资仍欠付，其他压力独立生效。',emit)
+        '原补薪通道已实际清偿工业区本案欠薪，剩余欠薪0；连续两期核验后下一班能力系数恢复为1。' or
+        string.format('工业区12班有限停工结束，下一班能力系数恢复为1；本案仍欠工资%.2f，未自动补薪。',repayment(w,c.debts[1])),emit)
     end
     return
   end
@@ -156,62 +150,18 @@ function M.step(w,emit)
   c={id='strike_'..s.serial,status='ACTIVE',debts={a},good=0,ends=s.clock+12}
   s.case=c; s.cases[c.id]=c
   publish(w,c,'strike_opened',
-    '工业区正式月结确认工业应付工资12、实际欠付至少3.6，连续四日未解决，罢工已形成；下一班工业生产设施能力预计降至50%，最长12班。可观察、协调或通过原欠薪通道补薪。',emit)
+    string.format('工业区正式月结应付工资12，实付%.2f、本案仍欠%.2f；欠薪不少于3.6已持续4日，罢工已形成。下一班工业生产设施能力系数为0.5，最长12班；农业和商业不受此停工影响。',a.paid,repayment(w,a)),emit)
 end
-local function exact(t,keys)
-  if type(t)~='table' then return false end
-  for k in pairs(t) do if not keys[k] then return false end end
-  return true
-end
+-- Observations have no dedicated player or institution decision protocol.
 function M.command(w,cmd,emit)
-  if w.paused or not enabled(w) then return no('paused_or_disabled') end
-  if not exact(cmd,{type=true,case_id=true,choice_id=true,request_id=true}) or cmd.type~='national_event_decision'
-    or type(cmd.case_id)~='string' or #cmd.case_id>128
-    or not choices[cmd.choice_id] or type(cmd.request_id)~='string' then return no('invalid_command') end
-  local err=L.external_request_error(w,cmd.request_id); if err then return no(err) end
-  if #cmd.request_id<1 or #cmd.request_id>128 or cmd.request_id:find('%c') then return no('invalid_request') end
-  local old=w.ledger.by_request_id[cmd.request_id]
-  if old then
-    if old.actor~='player_leader' or old.effect_id~=cmd.case_id..':'..cmd.choice_id
-      or (old.conditions or {}).family~='general_strike' then return no('request_id_conflict') end
-    return {ok=true,idempotent_hit=true,ledger_entry=old}
-  end
-  local s=w.national_strike; local c=s.case
-  if not c or c.id~=cmd.case_id or c.status~='ACTIVE' then return no('case_closed_or_unknown') end
-  if c.coordinated or (cmd.choice_id=='observe' and c.observed) then return no('choice_already_applied') end
-  if cmd.choice_id=='coordinate' and c.ends-s.clock<=4 then return no('too_late_to_coordinate') end
-  local ok,ref=A.check_permission(w,'player_leader','admin_execution','industrial')
-  if not ok then return no(ref) end
-  ok,err=A.check_hard_constraints(w,{actor_id='player_leader',action_type='admin_execution',target_id='industrial',region='industrial',region_id='industrial'})
-  if not ok then return no(err) end
-  local result=L.commit_atomic(w,{request_id=cmd.request_id,actor='player_leader',target='industrial',
-    type='admin_execution',source={kind='decision',id=cmd.request_id},authority_ref=ref,
-    effect_id=c.id..':'..cmd.choice_id,conditions={family='general_strike',choice_id=cmd.choice_id},
-    visibility='public',transfers={},summary=choices[cmd.choice_id]})
-  if not result.ok then return result end
-  if cmd.choice_id=='coordinate' then c.coordinated=s.clock; c.ends=s.clock+4 else c.observed=true end
-  publish(w,c,'strike_decision','工业区罢工处置：'..choices[cmd.choice_id]..'；已登记决定，后续产出按真实结算核验。',emit,result.ledger_entry.id)
-  return result
-end
-local function candidate(c,id)
-  return {candidate_id=c.id..':'..id,action_type='admin_execution',label=choices[id],
-    params={world_event_module='national_strike',case_id=c.id,choice_id=id}}
+  if type(cmd)~='table' or cmd.type~='national_event_decision' or not M.owns(w,cmd.case_id) then return nil end
+  return no('observational_event')
 end
 function M.candidates(w,a,list)
-  local s=w.national_strike; local c=s and s.case
-  if actor(a)~='player_leader' or w.paused or not enabled(w) or not c or c.status~='ACTIVE' or c.coordinated then return end
-  if not A.check_permission(w,'player_leader','admin_execution','industrial') or
-    not A.check_hard_constraints(w,{actor_id='player_leader',action_type='admin_execution',target_id='industrial',region='industrial',region_id='industrial'}) then return end
-  if not c.observed then list[#list+1]=candidate(c,'observe') end
-  if c.ends-s.clock>4 then list[#list+1]=candidate(c,'coordinate') end
+  return list
 end
 function M.act(w,request,a,cand,emit)
-  if actor(a)~='player_leader' or not exact(cand,{candidate_id=true,action_type=true,label=true,params=true})
-    or not exact(cand.params,{world_event_module=true,case_id=true,choice_id=true}) then return no('invalid_candidate') end
-  local p=cand.params
-  if type(p.case_id)~='string' or not choices[p.choice_id] or p.world_event_module~='national_strike'
-    or cand.action_type~='admin_execution' or cand.candidate_id~=p.case_id..':'..p.choice_id then return no('invalid_candidate') end
-  return M.command(w,{type='national_event_decision',request_id=request,case_id=p.case_id,choice_id=p.choice_id},emit)
+  return no('observational_event')
 end
 function M.view(w,a)
   local s=w.national_strike; local c=s and s.case; local out={family='general_strike',enabled=enabled(w),cases={}}
@@ -241,15 +191,9 @@ function M.public_evidence(w,row)
   end
   if not proof(w,sectors[1],c.debts[1]) or c.debts[1].amount<3.6-0.000001 then return end
   if c.status~='ACTIVE' and c.status~='RECOVERED' then return end
-  if row.ledger_id then
-    local found=false
-    for _,e in ipairs(w.ledger.entries) do
-      if e.id==row.ledger_id and e.status=='COMMITTED' and e.effect_id==c.id..':'..(c.coordinated and 'coordinate' or 'observe')
-        and (e.conditions or {}).family=='general_strike' then found=true end
-    end
-    if not found then return end
-  end
-  return {status=c.status,stage=c.id..':'..c.status..':'..(c.coordinated and 'coordinated' or c.observed and 'observed' or 'opened'),
+  if row.ledger_id or (row.kind~='strike_opened' and row.kind~='strike_recovered') then return end
+  if (row.kind=='strike_opened')~=(c.status=='ACTIVE') then return end
+  return {status=c.status,stage=c.id..':'..c.status,
     assessment='observed',severity='major',evidence=evidence(w,c)}
 end
 return M

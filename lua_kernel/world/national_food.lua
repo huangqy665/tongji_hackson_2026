@@ -20,7 +20,7 @@ function M.init(w)
 end
 -- Saved with the world; missing fields use defaults for older saves.
 local defaults={harvest_bonus_days=5,harvest_window_days=30,relief_days=6,
-  relief_min_days=1,leader_wait_days=3}
+  relief_min_days=1}
 local function param(w,k) return defaults[k] end
 local function enabled(s,f) return s.enabled and not s.disabled[f] end
 local function post(w,c,kind,summary,evidence,emit,ledger)
@@ -56,6 +56,7 @@ local function sample(w)
   return out,population
 end
 local function allocation(w,c)
+  if #c.regions~=1 then return nil end
   local data=sample(w); local gaps,total,need={},0,0
   local horizon=param(w,'relief_days')
   for _,id in ipairs(c.regions) do
@@ -84,7 +85,7 @@ local function allocation(w,c)
 end
 
 local function legal(w,actor,transfers)
-  if actor~='player_leader' and actor~='ministry_finance' then return false,'wrong_actor' end
+  if actor~='ministry_finance' then return false,'wrong_actor' end
   -- A finance office alone is not ownership of the treasury: require an
   -- actual authority edge/grant. Missing authority leaves the case pending.
   local ok,ref=H.check_permission(w,actor,'resource_transfer','national_treasury')
@@ -101,7 +102,8 @@ local function legal(w,actor,transfers)
   end
   return true,ref
 end
-local function decide(w,actor,cmd,emit,internal)
+local function decide(w,actor,cmd,emit)
+  if actor~='ministry_finance' then return deny('institution_required') end
   local s=w.national_food
   if w.paused then return deny('world_paused') end
   if not s or not enabled(s,'national_food_crisis') then return deny('disabled') end
@@ -109,10 +111,10 @@ local function decide(w,actor,cmd,emit,internal)
   for k in pairs(cmd) do
     if k~='type' and k~='case_id' and k~='choice_id' and k~='request_id' then return deny('unexpected_field') end
   end
-  if cmd.type~='national_event_decision' or (cmd.choice_id~='relief' and cmd.choice_id~='defer') then return deny('invalid_choice') end
+  if cmd.type~='national_event_decision' or cmd.choice_id~='relief' then return deny('invalid_choice') end
   local req=cmd.request_id
   if type(req)~='string' or #req==0 or #req>128 or req:find('%c') then return deny('invalid_request_id') end
-  if not internal and L.external_request_error(w,req) then return deny('reserved_request_id') end
+  if L.external_request_error(w,req) then return deny('reserved_request_id') end
   local old=s.requests[req]
   if old then
     if old.actor~=actor or old.case_id~=cmd.case_id or old.choice_id~=cmd.choice_id then return deny('request_id_conflict') end
@@ -121,19 +123,14 @@ local function decide(w,actor,cmd,emit,internal)
   if w.ledger.by_request_id[req] then return deny('request_id_conflict') end
   local c=s.cases[cmd.case_id]
   if not c or c.family~='national_food_crisis' or c.status~='OPEN' or c.decided then return deny('case_closed') end
-  if actor~='player_leader' and actor~='ministry_finance' then return deny('wrong_actor') end
-  if actor=='ministry_finance' and s.clock<(c.decision_after or math.huge) then return deny('leader_choice_window') end
   local result
-  if cmd.choice_id=='defer' then
-    if actor~='player_leader' then return deny('wrong_actor') end
-    result={ok=true,status='DEFERRED'}
-  else
+  do
     local transfers,benefits,evidence=allocation(w,c)
     if not transfers then return deny('insufficient_effective_gap_or_stock') end
     local ok,ref=legal(w,actor,transfers); if not ok then return deny(ref) end
     if type(emit)~='function' then return deny('missing_public_emitter') end
     result=L.commit_atomic(w,{request_id=req,actor=actor,type='resource_transfer',
-      source={kind=internal and 'event' or 'decision',id=req},effect_id=c.id,
+      source={kind='decision',id=req},effect_id=c.id,
       cause_event_id=c.cause,authority_ref=ref,transfers=transfers,
       visibility='private',scope={actor},summary=names[c.regions[1]]..'粮食保供：按有效缺口拨付国库可用粮。'})
     if not result.ok then return result end
@@ -147,26 +144,21 @@ local function decide(w,actor,cmd,emit,internal)
   s.requests[req]={actor=actor,case_id=c.id,choice_id=cmd.choice_id,result=copy(result)}
   return result
 end
-function M.command(w,cmd,emit) return decide(w,'player_leader',cmd,emit,false) end
+function M.command(w,cmd,emit) return deny('observational_event') end
 local function ordered(s)
   local ids={}; for id in pairs(s.cases) do ids[#ids+1]=id end; table.sort(ids); return ids
 end
 function M.candidates(w,actor,list)
   list=list or {}; actor=type(actor)=='table' and actor.id or actor
   local s=w.national_food
-  if w.paused or not s or not enabled(s,'national_food_crisis') then return list end
+  if actor~='ministry_finance' or w.paused or not s or not enabled(s,'national_food_crisis') then return list end
   for _,id in ipairs(ordered(s)) do local c=s.cases[id]
     if c.family=='national_food_crisis' and c.status=='OPEN' and not c.decided then
       local tr=allocation(w,c)
-      if tr and (actor~='ministry_finance' or s.clock>=c.decision_after) and legal(w,actor,tr) then
+      if tr and legal(w,actor,tr) then
         list[#list+1]={candidate_id='cand_'..c.id,action_type='resource_transfer',
           label=names[c.regions[1]]..'：按实际缺口拨粮',
           params={world_event_module='national_food',case_id=c.id,choice_id='relief'}}
-      end
-      if actor=='player_leader' then
-        list[#list+1]={candidate_id='cand_'..c.id..':defer',action_type='admin_execution',
-          label=names[c.regions[1]]..'：暂缓本案拨粮',
-          params={world_event_module='national_food',case_id=c.id,choice_id='defer'}}
       end
     end
   end
@@ -177,9 +169,9 @@ function M.act(w,request,actor,cand,emit)
   if type(cand)~='table' or type(cand.params)~='table' then return deny('invalid_candidate') end
   local p=cand.params
   for k in pairs(p) do if k~='world_event_module' and k~='case_id' and k~='choice_id' then return deny('invalid_candidate') end end
-  if p.world_event_module~='national_food' or (p.choice_id~='relief' and p.choice_id~='defer') or type(p.case_id)~='string'
-    or cand.candidate_id~='cand_'..p.case_id..(p.choice_id=='defer' and ':defer' or '') or cand.action_type~=(p.choice_id=='defer' and 'admin_execution' or 'resource_transfer') then return deny('invalid_candidate') end
-  return decide(w,actor,{type='national_event_decision',case_id=p.case_id,choice_id=p.choice_id,request_id=request},emit,false)
+  if p.world_event_module~='national_food' or p.choice_id~='relief' or type(p.case_id)~='string'
+    or cand.candidate_id~='cand_'..p.case_id or cand.action_type~='resource_transfer' then return deny('invalid_candidate') end
+  return decide(w,actor,{type='national_event_decision',case_id=p.case_id,choice_id=p.choice_id,request_id=request},emit)
 end
 function M.view(w,viewer)
   local s=w.national_food; if not s then return {} end
@@ -198,7 +190,7 @@ local function crisis(w,s,emit)
     end
     obs[#obs+1]={tick=w.tick,need=d and d.need or 0,gap=d and d.gap or 0,stock=d and d.stock or 0}
     if #obs>3 then table.remove(obs,1) end
-    s.streak[rid]=d and d.ratio>=0.25 and (#obs==1 and 1 or (s.streak[rid] or 0)+1) or 0
+    s.streak[rid]=d and d.need>0 and d.ratio>=0.25 and (#obs==1 and 1 or (s.streak[rid] or 0)+1) or 0
     local c=s.cases[s.active[rid]]
     if c and c.status=='OPEN' then
       local recovered=d and d.need>0 and d.gap==0 and d.stock>=2*d.need
@@ -207,15 +199,14 @@ local function crisis(w,s,emit)
         c.status='RECOVERED'; c.recovery_observations=copy(obs); s.cooldown[rid]=s.clock+30
         post(w,c,'recovered',names[rid]..'粮食保供危机解除：连续三日无口粮缺口且可用存粮达到两日需求。',
           {realized=true,recovery_days=3,minimum_reserve_days=2},emit)
-      elseif not c.decided and s.clock>=c.decision_after then
-        decide(w,'ministry_finance',{type='national_event_decision',case_id=c.id,
-          choice_id='relief',request_id='evt:national_food:relief:'..c.id},emit,true)
       end
     elseif s.streak[rid]>=3 and s.clock>=(s.cooldown[rid] or 0) then
       c=newcase(w,f,{rid}); s.active[rid]=c.id; c.opened_observations=copy(obs)
-      c.decision_after=s.clock+param(w,'leader_wait_days')
-      post(w,c,'opened',names[rid]..'粮食保供危机：当地连续三日实际口粮缺口各达25%；领导可拨粮或暂缓，三日等候期后财政部依法尝试。',
-        {realized=true,consecutive_days=3,minimum_shortage_ratio=0.25,leader_wait_days=3,relief_target_days=6},emit)
+      post(w,c,'opened',string.format('%s粮食保供危机：连续三日实际口粮缺口各达25%%；当日需求%.2f、缺口%.2f（%.1f%%）、当地可用存粮%.2f单位。',
+        names[rid],d.need,d.gap,d.ratio*100,d.stock),
+        {realized=true,consecutive_days=3,minimum_shortage_ratio=0.25,
+          need=d.need,gap=d.gap,shortage_ratio=d.ratio,stock=d.stock,observations=copy(obs),
+          region_count=1,unit='survival_goods游戏单位'},emit)
     end
   end
 end
@@ -294,15 +285,21 @@ function M.public_evidence(w,row)
         elseif d.gap~=0 or d.stock<2*d.need then return end
       end
       v=row.kind=='opened' and {consecutive_days=3,minimum_shortage_ratio=0.25} or {recovery_days=3,minimum_reserve_days=2}
+      local d=obs[#obs]
+      v.need=d.need; v.gap=d.gap; v.stock=d.stock; v.shortage_ratio=d.gap/d.need
+      v.observations=copy(obs); v.region_count=1; v.unit='survival_goods游戏单位'
     elseif row.kind=='relief_settled' and c.decided=='relief' then
       local e=w.ledger.by_request_id[c.relief_request]
       if not committed(w,e) or e.id~=c.relief_ledger or e.effect_id~=c.id or e.type~='resource_transfer'
-        or not e.source or e.source.id~=c.relief_request or (e.source.kind~='event' and e.source.kind~='decision')
-        or (e.actor~='player_leader' and e.actor~='ministry_finance') or #(e.transfers or {})~=1
+        or not e.source or e.source.id~=c.relief_request or e.source.kind~='decision'
+        or e.actor~='ministry_finance' or #(e.transfers or {})~=1
         or #(e.mints_burns or {})~=0 then return end
       local tr=e.transfers[1]
       if tr.from~='national_treasury' or tr.to~=homes[rid] or tr.resource~='survival_goods'
         or tr.amount<=0 or tr.amount~=proof.evidence.total_delivered then return end
+      local delta=e.resource_delta or {}
+      if ((delta.national_treasury or {}).survival_goods or 0)~=-tr.amount
+        or ((delta[homes[rid]] or {}).survival_goods or 0)~=tr.amount then return end
       v={total_delivered=tr.amount,region_count=1,target_days=6}
     end
   end

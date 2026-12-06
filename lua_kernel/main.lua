@@ -71,11 +71,15 @@ end
 
 -- 接口 3：generate_candidates(agent_id)
 function Kernel.generate_candidates(agent_id)
+  if agent_id=='player_leader' then
+    return JSON.encode({ok=false,reason='event_is_informational',candidates=setmetatable({},{__index={__is_array=true}})})
+  end
   return JSON.encode(DecisionTree.generate_candidates(W, agent_id, World.build_agent_view))
 end
 
 -- 接口 4：apply_decision(request_id, agent_id, candidate_id, version_guard)
 function Kernel.apply_decision(request_id, agent_id, candidate_id, version_guard)
+  if agent_id=='player_leader' then return JSON.encode({ok=false,reason='event_is_informational'}) end
   local guard = as_table(version_guard)
   local res = DecisionTree.execute_candidate(W, request_id, agent_id, candidate_id, guard)
   return JSON.encode(res)
@@ -156,11 +160,7 @@ function Kernel.enqueue_player_command(cmd)
     return JSON.encode({ ok = false, reason = "credit_not_player_command" })
   end
   if parsed.type=='national_event_decision' then
-    if not require('world.national_briefing').validate_command(parsed) then
-      return JSON.encode({ok=false,reason='invalid_national_command'})
-    end
-    -- Copy before queueing: callers cannot mutate an already validated command.
-    parsed={type=parsed.type,case_id=parsed.case_id,choice_id=parsed.choice_id,request_id=parsed.request_id}
+    return JSON.encode({ok=false,reason='event_is_informational'})
   end
   if parsed.type == "assign_office" then
     local result=run_player_cmd(parsed)
@@ -171,7 +171,7 @@ function Kernel.enqueue_player_command(cmd)
     return JSON.encode({ ok = false, reason = "invalid_player_arbiter" })
   end
   if parsed.type == "arbitrate" or parsed.type == "request_warehouse_audit"
-    or parsed.type == "request_batch_delivery" or parsed.type == "national_event_decision" then
+    or parsed.type == "request_batch_delivery" then
     local reason = Ledger.external_request_error(W, parsed.request_id)
     if reason then
       if reason == "reserved_event_request_id" and parsed.type ~= "arbitrate" then reason = "invalid_case_request" end
@@ -215,16 +215,20 @@ function Kernel.set_paused(flag)
     for _, queued in ipairs(W.ledger.ai_queue) do
       local item = type(queued) == "table" and queued or { type = "invalid_queue_item" }
       local result
-      if item.type == "counter" then
+      if item.type == "national_event_decision" then
+        result = { ok = false, reason = "event_is_informational" }
+      elseif item.type == "counter" then
         result = protected(DecisionTree.counter_proposal, W, item.request_id, item.actor_id, item.proposal_id, item.new_amount)
       elseif item.type == "credit" then
         result = protected(Credit.run_queued, W, item)
-      elseif item.type == "assign_office" or item.type == "submit_decree" or item.type == "confirm_decree" or item.type == "national_event_decision" or item.type == "request_warehouse_audit" or item.type == "request_batch_delivery" then
+      elseif item.type == "assign_office" or item.type == "submit_decree" or item.type == "confirm_decree" or item.type == "request_warehouse_audit" or item.type == "request_batch_delivery" then
         result = { ok = false, reason = "player_command_in_ai_queue" }
       elseif item.type == "invalid_queue_item" then
         result = { ok = false, reason = "invalid_queue_item" }
       elseif item.type == "arbitrate" then
         result = protected(DecisionTree.arbitrate_proposal, W, item.request_id, item.arbiter_id, item.proposal_id, item.approved_amount)
+      elseif item.agent_id == "player_leader" then
+        result = { ok = false, reason = "event_is_informational" }
       else
         result = protected(DecisionTree.execute_candidate, W, item.request_id, item.agent_id, item.candidate_id, item.version_guard)
         drained.decision_receipts[#drained.decision_receipts + 1] = {
@@ -291,11 +295,15 @@ function Kernel.run_demo_test()
   local agri_res = JSON.decode(Kernel.apply_decision("req_agri_001", "ministry_agriculture", agri_cands.candidates[1].candidate_id, agri_cands.version_guard))
   log("工信提案: " .. ind_res.proposal_id .. " | 农业提案: " .. agri_res.proposal_id)
 
-  -- 额外演示一笔独立提案的一轮还价 -> 二次还价自动升级 -> 中央财经委裁决
-  local neg_prop = JSON.decode(Kernel.apply_decision("req_ind_neg", "ministry_industry", ind_cands.candidates[2].candidate_id, ind_cands.version_guard))
-  local c1 = JSON.decode(Kernel.counter_proposal("req_cnt_1", "ministry_finance", neg_prop.proposal_id, 30))
-  local c2 = JSON.decode(Kernel.counter_proposal("req_cnt_2", "ministry_industry", neg_prop.proposal_id, 38))
-  local arb = JSON.decode(Kernel.arbitrate_proposal("req_arb_1", "central_finance_comm", neg_prop.proposal_id, 35))
+  -- 另开一局演示协商，避免在同一设施尚有待审预算时重复立项。
+  local negotiation = World.new_world(20261205)
+  local pack = DecisionTree.generate_candidates(negotiation, "ministry_industry", World.build_agent_view)
+  local neg_prop = DecisionTree.execute_candidate(negotiation, "req_ind_neg", "ministry_industry",
+    "cand_req_modest_ministry_industry", pack.version_guard)
+  local c1 = DecisionTree.counter_proposal(negotiation, "req_cnt_1", "ministry_finance", neg_prop.proposal_id, 30)
+  local c2 = DecisionTree.counter_proposal(negotiation, "req_cnt_2", "ministry_industry", neg_prop.proposal_id, 38)
+  local arb = DecisionTree.arbitrate_proposal(negotiation, "req_arb_1", "central_finance_comm", neg_prop.proposal_id, 35)
+  assert(arb.ok, arb.reason)
   log(string.format("协商状态流: 第1次还价=%s -> 第2次自动升级=%s(escalated=%s) -> 中央裁决=%s(核定%.0f)",
     c1.status, c2.status, tostring(c2.escalated), arb.status, arb.approved_amount))
 
@@ -435,6 +443,10 @@ for _,name in ipairs(mutating) do
     local args={...}
     local inflight=key=='end_decision' and W.decisions_in_flight and W.decisions_in_flight[args[1]]
     local result=JSON.decode(original(...))
+    if result.reason=='event_is_informational' then
+      result.revision=W.revision or 0
+      return JSON.encode(result)
+    end
     local changed=(result.ok==true and not result.idempotent_hit)
       or (key=='submit_decree' and result.status=='pending_interpretation')
     if key=='set_paused' then changed=old_paused~=W.paused
