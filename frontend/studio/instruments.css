@@ -1,0 +1,161 @@
+/* 右壁凹入电子日期屏 x558..653 y79..133 (768x432) */
+#date-inscription,
+.studio-led-slot {
+  position: absolute;
+  left: 72.6563%;
+  top: 18.287%;
+  width: 12.3698%;
+  height: 12.5%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.studio-led-bezel {
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  background: #171620;
+  border: 2px solid #5c3c28;
+  box-shadow:
+    inset 0 0 0 1px #0c0b10,
+    0 1px 0 rgba(235, 198, 142, 0.18);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 2px 3px;
+  image-rendering: pixelated;
+}
+
+.studio-px-digit {fill:#f0b862}
+.studio-px-sep {fill:#db9c61}
+.studio-led-bezel svg {shape-rendering:crispEdges}
+
+/* 中央屏右侧外框悬垂拉绳：避开 x221..516 地图与区名 */
+.studio-pull {
+  --pull-px: 0px;
+  position: absolute;
+  left: 67.4%;
+  top: 4.2%;
+  width: 22px;
+  height: 82px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  cursor: grab;
+  touch-action: pan-x;
+  z-index: 12;
+  outline: none;
+}
+
+.studio-pull:active {
+  cursor: grabbing;
+}
+
+.studio-pull-grommet {
+  position: relative;
+  display: block;
+  width: 8px;
+  height: 8px;
+  margin: 0 auto;
+  background: #d8cfc2;
+  border: 2px solid #3c271c;
+  box-shadow: inset 0 0 0 1px #8c6244;
+}
+
+.studio-pull-cord {
+  position: relative;
+  display: block;
+  width: 4px;
+  height: calc(46px + var(--pull-px));
+  margin: 0 auto;
+  background: repeating-linear-gradient(
+    to bottom,
+    #d8cfc2 0 3px,
+    #c85a32 3px 6px
+  );
+  border-left: 1px solid #3c271c;
+  border-right: 1px solid #3c271c;
+  box-sizing: border-box;
+  transition: height 0.14s ease-out;
+}
+
+.studio-pull.is-dragging .studio-pull-cord {
+  transition: none;
+}
+
+.studio-pull-handle {
+  position: relative;
+  display: block;
+  width: 14px;
+  height: 18px;
+  margin: 0 auto;
+  background: #c85a32;
+  border: 2px solid #2b1b13;
+  box-shadow:
+    inset 2px 0 0 #e3855c,
+    inset -2px 0 0 #7a3118,
+    0 2px 0 rgba(12, 11, 16, 0.55);
+}
+
+.studio-pull-handle::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 5px;
+  right: 3px;
+  height: 2px;
+  background: #d8cfc2;
+  box-shadow: 0 5px 0 #d8cfc2;
+}
+
+/* 手机竖屏 390px 移入 #mobile-monitor 右侧边沿槽，避让 .crt-rail 与 .crt-meta-tag */
+#mobile-monitor {
+  position: relative;
+}
+
+.studio-pull.is-mobile-slot {
+  left: auto;
+  right: 4px;
+  top: 6px;
+  width: 28px;
+  height: 68px;
+  z-index: 20;
+}
+
+.studio-pull.is-mobile-slot .studio-pull-cord {
+  height: calc(34px + var(--pull-px));
+}
+
+.studio-pull.is-mobile-slot .studio-pull-handle {
+  width: 14px;
+  height: 14px;
+}
+
+.device-readable {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.studio-led-bezel {padding:3%;border-color:#55473c;box-shadow:inset 1px 2px #151418,inset -1px -1px #797161}
+.studio-led-bezel svg {width:93%;height:65%;display:block}
+#mob-date {display:block;width:114px;height:30px;flex:none}
+#mob-date .studio-led-bezel {padding:0 3px}
+#mob-date .studio-led-bezel svg {width:100%;height:80%}
+.studio-pull {left:68.36%;top:5.3%;transform:translateX(-50%);display:flex;align-items:center;justify-content:flex-start;flex-direction:column;width:44px;touch-action:none;overflow:visible;user-select:none;-webkit-tap-highlight-color:transparent}
+.studio-pull > span {pointer-events:none;flex:none}
+.studio-pull:focus-visible {outline:2px dashed #eac89d;outline-offset:0}
+.studio-pull-cord {height:calc(40px + var(--pull-px));background:repeating-linear-gradient(to bottom,#d3c5ac 0 3px,#987348 3px 6px)}
+.studio-pull.is-mobile-slot {position:absolute;left:auto;right:0;top:1px;transform:none;width:44px;height:44px}
+.studio-pull.is-mobile-slot .studio-pull-cord {height:calc(18px + var(--pull-px))}
+#mobile-monitor .crt-rail:has(.studio-pull) {padding-right:47px}
+.mobile-duty-strip .mobile-row:first-child {justify-content:space-between}
+@media(max-width:600px) and (orientation:portrait){
+  .room-camera .studio-pull {height:45px}
+  .room-camera .studio-pull-cord {height:calc(19px + var(--pull-px))}
+  .room-camera .studio-pull-grommet {width:6px;height:6px}
+  .room-camera .studio-pull-handle {width:10px;height:13px}
+  .room-camera .studio-pull-handle::after {left:1px;right:1px;top:2px;box-shadow:0 4px #d8cfc2}
+}
+@media (prefers-reduced-motion:reduce){.studio-pull-cord{transition:none}}

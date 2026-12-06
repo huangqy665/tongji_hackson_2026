@@ -29,6 +29,8 @@ function normalizeDecree(decree) {
 export class Game {
   constructor(kernel) {
     this.kernel = kernel;
+    this.hostId = randomUUID();
+    this.stateSequence = 0;
     this.events = [];
     this.decrees = new Map();
     this.drafts = new DecreeDraftStore(this);
@@ -58,16 +60,24 @@ export class Game {
     const signature = JSON.stringify(state);
     if (signature !== this.stateSignature) {
       this.stateSignature = signature;
-      this.stateSequence = (this.stateSequence ?? 0) + 1;
+      this.stateSequence++;
     }
-    return { ...state, state_sequence: this.stateSequence };
+    return { ...state, host_id: this.hostId, state_sequence: this.stateSequence };
+  }
+
+  async attach() {
+    return this.initializeSession(await this.kernel.call('get_snapshot'));
   }
 
   async reset() {
-    const result = await this.kernel.call('reset');
+    const { snapshot } = await this.kernel.call('reset');
+    return this.initializeSession(snapshot);
+  }
+
+  async initializeSession(snapshot) {
     this.reports = { session_id: randomUUID(), days: [], months: [] };
     this.monthEvidence = new Map();
-    this.updateSnapshot(result.snapshot);
+    this.updateSnapshot(snapshot);
     // A restricts local government views to their jurisdictions. Keep only the IDs.
     this.regionalOffices = {};
     for (const agent of this.snapshot.agents_status.filter(agent => agent.system_group === 'local_gov')) {
@@ -84,6 +94,7 @@ export class Game {
     this.eventCursor = 0;
     this.dictionary = undefined;
     await this.syncDecrees();
+    await this.collectEvents({ wake: false });
     return this.state();
   }
 
@@ -100,7 +111,7 @@ export class Game {
     }
   }
 
-  async collectEvents() {
+  async collectEvents({ wake = true } = {}) {
     for (;;) {
       const page = await this.kernel.call('get_events', this.eventCursor, 200);
       if (page.error) throw Error(page.error);
@@ -109,12 +120,18 @@ export class Game {
           summary: event.summary || event.type || '世界状态更新' };
         this.events.push(entry);
         if (entry.type === 'monthly_report' && !this.reports.months.some(m => m.month_index === entry.month_index)) {
-          this.reports.months.push(entry);
+          const month = { ...entry };
+          if (entry.tick === this.snapshot.tick) {
+            month.regions = list(this.snapshot.regions).map(({ id, name, population, inventory, satisfaction }) => ({
+              id, name, population, satisfaction, inventory: { production_goods: inventory?.production_goods }
+            }));
+          }
+          this.reports.months.push(month);
           if (this.reports.months.length > maxMonths) this.monthEvidence.delete(this.reports.months.shift().month_index);
           await this.recordMonthEvidence(entry);
         }
         const recipients = [...list(entry.receivers), ...(typeof entry.receiver === 'string' ? [entry.receiver] : [])];
-        this.scheduler?.wake(recipients, entry.type);
+        if (wake) this.scheduler?.wake(recipients, entry.type);
       }
       if (!Number.isSafeInteger(page.next_cursor) || page.next_cursor < this.eventCursor ||
           (page.has_more && page.next_cursor === this.eventCursor)) throw Error('事件游标没有向前推进');
@@ -166,6 +183,25 @@ export class Game {
     const evidence = this.monthEvidence.get(monthIndex);
     if (!evidence) throw new RequestError(404, '找不到该月报');
     return evidence;
+  }
+
+  async governance() {
+    const network = await this.kernel.call('get_governance_network');
+    return { ...network, edges: list(network.edges), session_id: this.reports.session_id, tick: this.snapshot.tick };
+  }
+
+  async fiscalReports() {
+    const { historical_samples: history } = await this.kernel.call('get_player_report', { limit: 0 });
+    return { ...this.reports, revision: this.snapshot.revision,
+      historical_samples: { ...history, months: list(history.months), years: list(history.years) } };
+  }
+
+  async reportObservation(period, index) {
+    const source_id = `chronicle:${period}:${index}`;
+    const trace = await this.kernel.call('get_trace', { source_id }, 'player_leader');
+    const observations = list(trace.observations);
+    if (!observations.length) throw new RequestError(404, '该期还没有结算样本');
+    return { ...trace, observations, session_id: this.reports.session_id };
   }
 
   async agent(id) {
