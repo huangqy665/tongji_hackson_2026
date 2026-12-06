@@ -80,6 +80,7 @@
     const polText = item.polarity === "positive" ? "利好" : item.polarity === "negative" ? "警示" : "中性";
     popoverEl = document.createElement("div");
     popoverEl.className = "evh-popover";
+    popoverEl.dataset.eventKey = item.eventKey;
     popoverEl.innerHTML = `
       <img class="evh-popover-art" src="${cardSrc(item.eventKey)}" alt="${item.title}">
       <div class="evh-popover-body">
@@ -146,6 +147,35 @@
     renderTrays();
   }
 
+  function isResolvedEvent(ev) {
+    const st = String(ev.status || "").toUpperCase();
+    if (["RECOVERED", "RESOLVED", "CLOSED", "ENDED", "CANCELLED", "EXPIRED"].includes(st)) return true;
+    const kd = String(ev.kind || "").toLowerCase();
+    if (/(?:^|_)(recovery|recovered|resolved|ended|closed|expired|cancelled|cleared|lifted)$/.test(kd)) return true;
+    const text = String(ev.title || "") + " " + String(ev.summary || "");
+    if (/(?:寒潮|洪灾|洪涝|干旱|晚霜|流行病|危机|罢工|故障|欠薪|争料|短缺)[^，。]{0,8}(?:结束|消退|解除|恢复|复工|修复|平息|结案)/.test(text)) return true;
+    if (/已(?:解除|恢复|结束|消退|复工|修复|结案|撤销|到期)/.test(text)) return true;
+    return false;
+  }
+
+  function removeRegionEvent(eventKey, regs, incidentId) {
+    const targets = regs && regs.length ? regs.filter((r) => ANCHORS[r]) : Object.keys(ANCHORS);
+    let changed = false;
+    targets.forEach((rid) => {
+      const before = activeBuffs[rid].length;
+      activeBuffs[rid] = activeBuffs[rid].filter((x) => {
+        if (incidentId && x.incidentId && x.incidentId === incidentId) return false;
+        return x.eventKey !== eventKey;
+      });
+      if (activeBuffs[rid].length !== before) changed = true;
+    });
+    if (popoverEl && popoverEl.dataset.eventKey === eventKey) {
+      popoverEl.remove();
+      popoverEl = null;
+    }
+    if (changed) renderTrays();
+  }
+
   function processState(st) {
     if (!st || typeof st !== "object") return;
     if (st.session_id && currentSessionId && st.session_id !== currentSessionId) {
@@ -176,8 +206,13 @@
       } else {
         regs = [meta.defaultRegion || "agricultural"];
       }
+      if (isResolvedEvent(ev)) {
+        removeRegionEvent(key, regs, ev.incident_id || null);
+        return;
+      }
       showRegionEvent({
         id: ev.id,
+        incidentId: ev.incident_id || null,
         eventKey: key,
         title: ev.title || meta.label,
         polarity: meta.polarity,
