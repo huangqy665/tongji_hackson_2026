@@ -29,6 +29,8 @@ function normalizeDecree(decree) {
 export class Game {
   constructor(kernel) {
     this.kernel = kernel;
+    this.hostId = randomUUID();
+    this.stateSequence = 0;
     this.events = [];
     this.decrees = new Map();
     this.drafts = new DecreeDraftStore(this);
@@ -58,9 +60,9 @@ export class Game {
     const signature = JSON.stringify(state);
     if (signature !== this.stateSignature) {
       this.stateSignature = signature;
-      this.stateSequence = (this.stateSequence ?? 0) + 1;
+      this.stateSequence++;
     }
-    return { ...state, state_sequence: this.stateSequence };
+    return { ...state, host_id: this.hostId, state_sequence: this.stateSequence };
   }
 
   async attach() {

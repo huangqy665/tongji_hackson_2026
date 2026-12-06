@@ -19,30 +19,27 @@
   const digestTools = {label: key => key === 'food_shortage' ? '生活物资短缺' : zh(key,'政务记录'), narrative,
     reportLink: month => action('reports',month,'查看本期月报')};
   const subscribers = () => { for (const fn of listeners) fn(model); };
-  const retiredSessions = new Set();
+  const retiredSessions = new Set(), retiredHosts = new Set();
   let raw, stateSignature='', model=emptyModel, pollRevision=0, latestRead=0, busy=false, queue=Promise.resolve(), route=null, origin=null;
   let agentView=null, agentKey='', agentRequest=0, pendingScreen=null, modulesReady=false;
   let dialog, body, heading, dock, back, msg, lastHTML='';
-  function acceptState(previous, next, retired) {
-    const sid = next && next.session_id;
-    const tick = next && next.snapshot && next.snapshot.tick;
-    if (typeof sid !== 'string' || !sid || !Number.isInteger(tick)) return false;
-    if (retired && retired.has(sid)) return false;
-    if (previous && previous.session_id === sid) {
-      const prevSnap = previous.snapshot || {};
-      const nextSnap = next.snapshot || {};
-      for (const k of ['tick', 'revision', 'state_sequence']) {
-        const p = prevSnap[k] ?? previous[k];
-        const n = nextSnap[k] ?? next[k];
-        if (typeof p === 'number' && typeof n === 'number' && n < p) return false;
-      }
-    } else if (previous && previous.session_id && previous.session_id !== sid) {
-      retired.add(previous.session_id);
+  function acceptState(previous, next, retired, retiredHosts) {
+    if (typeof next?.session_id !== "string" || !next.session_id || !Number.isInteger(next?.snapshot?.tick)) return false;
+    if (retired?.has(next.session_id) || (next.host_id && retiredHosts?.has(next.host_id))) return false;
+    if (previous?.host_id && !next.host_id) return false;
+    const sameSession = previous?.session_id === next.session_id;
+    const sameHost = Boolean(previous?.host_id && next.host_id && previous.host_id === next.host_id);
+    if ((sameHost || sameSession) && previous?.state_sequence != null && next.state_sequence != null && next.state_sequence < previous.state_sequence) return false;
+    if (sameSession) {
+      const prevRev = previous.snapshot?.revision, nextRev = next.snapshot.revision;
+      if (next.snapshot.tick < previous.snapshot.tick || (prevRev != null && nextRev != null && nextRev < prevRev)) return false;
     }
+    if (!sameSession && previous?.session_id) retired?.add(previous.session_id);
+    if (!sameHost && previous?.host_id && next.host_id) retiredHosts?.add(previous.host_id);
     return true;
   }
   function publish(payload) {
-    if (!Array.isArray(payload?.snapshot?.regions) || !acceptState(raw,payload,retiredSessions)) return false;
+    if (!Array.isArray(payload?.snapshot?.regions) || !acceptState(raw,payload,retiredSessions,retiredHosts)) return false;
     const snapshot = payload.snapshot;
     const nextSignature=JSON.stringify(payload);
     if(nextSignature===stateSignature && model.statusText!=='连接中断，正在重试')return true;
@@ -65,9 +62,9 @@
     if (dialog.open && route) render();
     return true;
   }
-  async function api(path,body) {
+  async function api(path,body,issuedIn) {
     const options=body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-      ...body,session_id:raw.session_id,command_id:globalThis.crypto?.randomUUID?.() || 'ui-'+Date.now()+'-'+Math.random().toString(36).slice(2)
+      ...body,session_id:issuedIn,command_id:globalThis.crypto?.randomUUID?.() || 'ui-'+Date.now()+'-'+Math.random().toString(36).slice(2)
     })}:{};
     const response=await fetch(path,{...options,cache:'no-store'});
     if (!response.ok) throw Error('暂时无法读取或执行此项操作');
@@ -75,22 +72,40 @@
   }
   async function refresh() {
     if (busy) return;
-    const id=++pollRevision;
-    try { const result=await api('/api/state'); if (id>=latestRead) {latestRead=id; publish(result);} }
+    const id=++pollRevision, hostAtStart=raw?.host_id;
+    try {
+      const result=await api('/api/state');
+      if (raw?.host_id && raw.host_id!==hostAtStart && result?.host_id!==raw.host_id) return;
+      if (id>=latestRead) {latestRead=id; publish(result);}
+    }
     catch { if (id>=latestRead) {model={...model,statusText:'连接中断，正在重试'};subscribers();} }
   }
   function command(run) {
-    queue=queue.then(async()=>{
-      if (!raw) return;
-      busy=true;latestRead=++pollRevision;model={...model,busy};subscribers();
-      try { const state=await run(); if (state) publish(state); }
-      catch { tell('操作未完成，请重试。'); }
-      finally { busy=false;model={...model,busy};subscribers();refresh(); }
+    const issuedIn = raw?.session_id;
+    queue = queue.then(async () => {
+      if (!issuedIn || raw?.session_id !== issuedIn) {
+        return;
+      }
+      busy = true;
+      latestRead = ++pollRevision;
+      model = { ...model, busy };
+      subscribers();
+      try {
+        const state = await run(issuedIn);
+        if (state) publish(state);
+      } catch {
+        tell('操作未完成，请重试。');
+      } finally {
+        busy = false;
+        model = { ...model, busy };
+        subscribers();
+        refresh();
+      }
     });
     return queue;
   }
-  function togglePause() { return command(()=>api('/api/pause',{paused:!raw.snapshot.paused})); }
-  function setSpeed(n) { if(Number.isInteger(n)&&n>=1&&n<=5) return command(()=>n===raw.speed?null:api('/api/speed',{speed:n})); }
+  function togglePause() { return command(issuedIn=>api('/api/pause',{paused:!raw.snapshot.paused},issuedIn)); }
+  function setSpeed(n) { if(Number.isInteger(n)&&n>=1&&n<=5) return command(issuedIn=>n===raw.speed?null:api('/api/speed',{speed:n},issuedIn)); }
   let messageTimer;
   function tell(text){
     msg.textContent=text;
@@ -316,7 +331,7 @@
       else if(el.dataset.gdWake && route?.kind==='agent' && route.id===el.dataset.gdWake){
         if(busy)return;
         el.disabled=true;const id=el.dataset.gdWake;
-        command(()=>api('/api/agents/'+encodeURIComponent(id)+'/wake',{})).finally(()=>{
+        command(issuedIn=>api('/api/agents/'+encodeURIComponent(id)+'/wake',{},issuedIn)).finally(()=>{
           if(el.isConnected)el.disabled=false;
           if(route?.kind==='agent'&&route.id===id){agentKey='';render();}
         });
@@ -327,7 +342,7 @@
       }else if(el.dataset.gdReset && route?.kind==='help'){
         if(el.dataset.gdReset==='confirm' && route.confirmReset){
           el.disabled=true;
-          command(()=>api('/api/reset',{})).finally(()=>{if(el.isConnected)el.disabled=false;});
+          command(issuedIn=>api('/api/reset',{},issuedIn)).finally(()=>{if(el.isConnected)el.disabled=false;});
         }else{
           route.confirmReset=el.dataset.gdReset==='ask';render();
           body.querySelector(route.confirmReset?'[data-gd-reset="cancel"]':'[data-gd-reset="ask"]')?.focus();

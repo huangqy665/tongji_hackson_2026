@@ -6,8 +6,8 @@
 
 | 调用 | 用途 |
 | --- | --- |
-| `GET /api/state` | 整局状态，含 `session_id`、`state_sequence`、`snapshot`、`speed`、`events`、`decrees`、`regional_offices` 和 `decision_runtime`。政令字典见 `registered_dictionary`。地区到地方治理主体的映射由 A 的辖区视野生成。 |
-| `GET /api/stream` | SSE 状态流，事件名为 `state`，每条消息携带完整整局状态。也可以轮询 `/api/state`。 |
+| `GET /api/state` | 整局状态，含 `host_id`、`session_id`、`state_sequence`、`snapshot`、`speed`、`events`、`decrees`、`regional_offices` 和 `decision_runtime`。政令字典见 `registered_dictionary`。地区到地方治理主体的映射由 A 的辖区视野生成。 |
+| `GET /api/stream` | 每条 SSE `state` 消息都是完整状态。首次连接从宿主队列取得已提交帧；15 秒心跳重发最近一次完整帧。也可以轮询 `/api/state`。 |
 | `GET /api/governance` | 当前局号、游戏日、A 登记的人物、职务、机构、带方向和有效状态的制度关系及关系类型。近期实际往来另取自 `snapshot.message_links`。 |
 | `GET /api/agents/:id` | 主体有权读取的世界状态、已入账变动、执行回执和近期 `decision_history`，附 `session_id` 和 `revision`。信贷参与者还可读取其可见信用头寸。 |
 | `POST /api/agents/:id/wake` | 请求激活或重新评估已注册的主体，返回整局状态。 |
@@ -53,7 +53,7 @@
 
 每主体同时最多一个在途请求，每游戏日最多启动四次，超出频次的唤醒会合并。模型等待按现实时间计算，位于 Lua 写入队列之外。近期记录包括请求、局号、主体、触发原因、游戏日、候选、决策依据及应用状态。判定是否完成交易要看 Lua 的实际回执，如 `queued`、`committed` 或 `rejected`。
 
-浏览器通过 `window.acceptGameState(state)` 或 `game-state-input` 接收外部整局状态，HTTP 与 SSE 回包走同一条校验路径，通过后再发出内部 `game-state` 通知。同局发生多次写入时使用 `snapshot.revision` 区分同日变化，`state_sequence` 表示宿主状态顺序。界面应按局号过滤旧回复，在新状态到达后抛弃滞后的同局状态。主体视野和当期报告都可能在同一日变化，缓存应核对局号、日数与修订号。
+浏览器通过 `window.acceptGameState(state)` 或 `game-state-input` 接收外部整局状态，HTTP 与 SSE 回包走同一条校验路径，通过后再发出内部 `game-state` 通知。同一 `host_id` 下，`state_sequence` 随状态变化递增，玩家重开后继续计数；服务重启会生成新的 `host_id`。界面按同一宿主的序号排除迟到的状态。同局发生多次写入时使用 `snapshot.revision` 区分同日变化。主体视野和当期报告的缓存应核对局号、日数与修订号。
 
 ## 事件与报告
 

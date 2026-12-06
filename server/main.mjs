@@ -33,8 +33,9 @@ let tail = Promise.resolve();
 // Timer advances and HTTP actions share one ordered stream into the single Lua world.
 function enqueue(work) {
   const result = tail.then(async () => {
-    try { return await work(); }
-    finally { try { publish(); } catch (error) { console.error('状态推送失败', error.message); } }
+    const value = await work();
+    try { publish(); } catch (error) { console.error('状态推送失败', error.message); }
+    return value;
   });
   tail = result.catch(() => {});
   return result;
@@ -262,15 +263,20 @@ const server = http.createServer(async (request, response) => {
       if (origin && origin !== 'http://' + host) throw new RequestError(403, '仅接受游戏页面的同源请求');
       if (url.pathname === '/api/stream' && request.method === 'GET') {
         response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive' });
-        subscribers.add(response);
+        let heartbeat;
+        response.once('close', () => { clearInterval(heartbeat); subscribers.delete(response); });
         response.on('error', () => dropSubscriber(response));
-        const state = await enqueue(() => { startSimulation(); return game.state(); });
-        sendState(response, JSON.stringify(state));
-        const heartbeat = setInterval(() => {
-          try { sendState(response, JSON.stringify(game.state())); } catch { dropSubscriber(response); }
-        }, 15000);
-        heartbeat.unref();
-        request.on('close', () => { clearInterval(heartbeat); subscribers.delete(response); });
+        await enqueue(() => {
+          if (response.destroyed) return;
+          startSimulation();
+          // Existing subscribers receive any change from starting the simulation.
+          // Join afterwards so this observer gets precisely one committed initial frame.
+          publish();
+          subscribers.add(response);
+          sendState(response, lastPublished);
+          heartbeat = setInterval(() => sendState(response, lastPublished), 15000);
+          heartbeat.unref();
+        });
         return;
       }
       const data = request.method === 'POST' ? await readBody(request) : null;

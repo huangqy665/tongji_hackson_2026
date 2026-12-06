@@ -29,6 +29,67 @@ test('studio entry uses one state guard for polling, streaming and command resul
   assert.equal(acceptState(next,previous,retired),false);
 });
 
+test('a delayed first GET cannot retire the fresh SSE session; a restarted host rejects late packets', async () => {
+  const h = functionsFrom(game, '  function acceptState(', '  async function api(', {
+    raw:null, stateSignature:'', model:{}, retiredSessions:new Set(), retiredHosts:new Set(),
+    document:{querySelector:()=>null}, route:null, clearAgent(){}, history:[],
+    window:{GameText:{register(){}},CivicDigest:{highlight(){}},dispatchEvent(){}},
+    CustomEvent:class {}, digestTools:{},list:v=>v||[],metricKeys:[],dateLabel:()=>'',subscribers(){},busy:false,dialog:{open:false}
+  });
+  const frame=(host,session,seq,tick)=>({host_id:host,session_id:session,state_sequence:seq,speed:1,
+    snapshot:{tick,revision:tick,regions:[],agents_status:[]},events:[],decrees:[]});
+  let release;
+  const firstGet = new Promise(resolve=>{release=resolve;}).then(h.publish);
+  assert.equal(h.publish(frame('A','new',11,0)),true);
+  release(frame('A','old',10,80));
+  assert.equal(await firstGet,false);
+  assert.equal(h.publish(frame('A','new',12,1)),true);
+  assert.equal(h.publish(frame('B','restarted',1,0)),true);
+  assert.equal(h.publish(frame('A','previously-unseen',99,90)),false);
+  assert.equal(h.raw.session_id,'restarted');
+});
+
+test('a queued player command binds to the session where the player acted', async () => {
+  for (const switchWhileQueued of [true,false]) {
+    let release;
+    const waiting = new Promise(resolve=>{release=resolve;}), posted=[];
+    const ctx = functionsFrom(game, '  async function api(', '  let messageTimer;', {
+      raw:{session_id:'original',speed:1},queue:Promise.resolve(),model:{},pollRevision:0,latestRead:0,
+      busy:false,subscribers(){},publish(){},tell(){},
+      async fetch(url,options){
+        if(options.method==='POST') {
+          posted.push([url,JSON.parse(options.body).session_id]);
+          if(posted.length===1) await waiting;
+        }
+        return {ok:true,json:async()=>null};
+      }
+    });
+    const entered=ctx.setSpeed(2);
+    await new Promise(resolve=>setImmediate(resolve));
+    const queued=ctx.setSpeed(3);
+    if(switchWhileQueued)ctx.raw={session_id:'replacement',speed:1};
+    release();await Promise.all([entered,queued]);
+    assert.deepEqual(posted,switchWhileQueued?[['/api/speed','original']]:[['/api/speed','original'],['/api/speed','original']]);
+  }
+});
+
+test('first poll from an unseen old host cannot replace a state received during that poll', async () => {
+  let release;
+  const accepted=[];
+  const context=functionsFrom(game,'  async function refresh()', '  function command(', {
+    raw:null,busy:false,pollRevision:0,latestRead:0,model:{},subscribers(){},
+    api:()=>new Promise(resolve=>{release=resolve;}),publish:packet=>accepted.push(packet.host_id)
+  });
+  const first=context.refresh();
+  context.raw={host_id:'after-restart'};
+  release({host_id:'before-restart'});await first;
+  assert.deepEqual(accepted,[]);
+  // A poll started after the current host was established can discover its successor.
+  const after=context.refresh();
+  release({host_id:'next-restart'});await after;
+  assert.deepEqual(accepted,['next-restart']);
+});
+
 test('same-day revision refreshes the active agency and ignores stale session replies', async () => {
   let calls = 0;
   const id = 'central_general_office';

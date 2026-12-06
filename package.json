@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "start": "node server/main.mjs",
-    "test": "node --test tests/node_frontend.mjs tests/node_integration.mjs tests/node_kernel_lifecycle.mjs tests/node_decree_frontend.mjs tests/node_decrees.mjs"
+    "test": "node --test tests/node_frontend.mjs tests/node_integration.mjs tests/node_kernel_lifecycle.mjs tests/node_decree_frontend.mjs tests/node_decrees.mjs tests/node_state_frames.mjs"
   },
   "engines": {
     "node": ">=18"
