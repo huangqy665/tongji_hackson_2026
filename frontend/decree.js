@@ -248,14 +248,25 @@
     };
     document.head.append(h('style', {}, CSS));
     const title = h('h3', {}, '政令拟办'), headerInfo = h('span', { class: 'dd-n' }), toggle = h('button', { type: 'button', class: 'dd-small' });
-    const form = h('div'), messages = h('div', { role: 'status' }), actions = h('div', { class: 'dd-actions' });
+    const form = h('div'), messages = h('div', { role: 'status' }), actions = h('div', { class: 'dd-actions dd-screen-actions' });
     const savedStatus = h('div', { class: 'dd-status' }), records = h('div', { class: 'dd-footer' });
-    const body = h('div', {}, form, savedStatus, messages, actions, records);
-    const root = h('section', { class: 'dd' }, h('div', { class: 'dd-h' }, title, headerInfo, toggle), body);
+    const archive = h('details', { class: 'dd-history' }, h('summary', {}, '政令记录'), records);
+    const body = h('div', { class: 'dd-b' }, form, savedStatus, messages, archive);
+    const root = h('section', { class: 'dd' }, h('div', { class: 'dd-h' }, title, headerInfo, toggle), body, actions);
     dock.replaceChildren(root);
     let renderedEpoch = -1, recordsSignature = '', fieldset, createButton, scopeSummaries = {};
     const refresh = () => global.dispatchEvent(new CustomEvent('game-refresh'));
     const controller = createDecreeController({ onChange: render, onRefresh: refresh });
+    global.GameDecrees = {
+      select(id) {
+        const s = controller.getState() || {};
+        controller.setOpen(true);
+        if (id === undefined || id === null || id === '') return;
+        const target = String(id);
+        const same = s.selectedId !== undefined && s.selectedId !== null && String(s.selectedId) === target;
+        if (!same || !s.envelope) controller.loadDraft(target);
+      }
+    };
     toggle.addEventListener('click', () => controller.setOpen(!controller.getState().open));
     const choices = (state, field) => Array.isArray(state.dict?.[field]) ? state.dict[field] : DEF[field] || [];
     const checkbox = (checked, change, attrs = {}) => h('input', { type: 'checkbox', checked, onchange: e => change(e.target.checked), ...attrs });
@@ -268,7 +279,7 @@
       if (!envelope) {
         createButton = h('button', { class: 'dd-btn', type: 'button', onclick: () => controller.create() }, '解释原文并生成草案');
         fieldset.append(h('p', { class: 'dd-n' }, '1 解释原文 → 2 核对并保存结构化版本 → 3 确认签发'),
-          h('textarea', { class: 'dd-ta', 'aria-label': '政令原文', placeholder: '例如：未来三个月优先保障粮食供应；财政支出不超过30；禁止新增贷款。', oninput: e => controller.setText(e.target.value) }, state.text),
+          h('textarea', { class: 'dd-ta', 'aria-label': '政令原文', placeholder: '例如：未来三个月提高就业，财政支出不超过30。', oninput: e => controller.setText(e.target.value) }, state.text),
           h('p', { class: 'dd-n' }, '当前使用词典规则识别目标、动作、范围与常见数量句式。未识别或有歧义的内容会列出，请核对预览。'), createButton);
         form.replaceChildren(fieldset); return;
       }
@@ -343,7 +354,7 @@
     }
 
     function render(state) {
-      body.hidden = !state.open; toggle.textContent = state.open ? '收起' : '展开';
+      body.hidden = !state.open; actions.hidden = !state.open || !state.envelope && !controller.controls().canRetry; toggle.textContent = state.open ? '收起' : '展开';
       headerInfo.textContent = state.ready ? `生效 ${state.list.filter(d => d.status === 'active').length} · 排队 ${state.list.filter(d => d.status === 'queued').length}` : '正在同步对局';
       if (renderedEpoch !== state.formEpoch) { editor(state); renderedEpoch = state.formEpoch; }
       if (fieldset) fieldset.disabled = !state.ready || state.busy || (!!state.envelope && state.envelope.status !== 'draft');

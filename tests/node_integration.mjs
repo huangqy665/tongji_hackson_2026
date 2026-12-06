@@ -36,6 +36,7 @@ test('real HTTP → Python local rules → one Lua world; pause, IDs, resume, re
   });
   const get = async route => { const response = await fetch(base + route); assert.equal(response.status, 200); return response.json(); };
   const initial = await get('/api/state');
+  assert.equal(initial.snapshot.revision, 0, 'Opening the host must attach to the world created by Lua');
   const sid = initial.session_id;
   const post = async (route, body, id, session = sid) => {
     const response = await fetch(base + route, { method: 'POST', headers: { 'Content-Type': 'application/json' },

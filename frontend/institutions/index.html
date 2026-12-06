@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>机构谱系 · 国家模拟器</title>
+  <link rel="stylesheet" href="/institutions/style.css">
+  <link rel="stylesheet" href="/institutions/diagram.css">
+  <script defer src="/institutions/diagram.js"></script>
+  <script defer src="/institutions/governance.js"></script>
+  <script defer src="/game-ui.js"></script>
+  <script defer src="/institutions/app.js"></script>
+</head>
+<body>
+  <div class="room-shell" data-view="institutions-graph">
+    <header class="top-bar">
+      <div class="bar-left">
+        <a id="back-link" class="cmd-btn" href="/studio/index.html" data-action="back">◀ 返回</a>
+        <span class="board-title">机构关系</span>
+        <span id="meta-clock" class="clock-tag" data-role="clock">待命</span>
+      </div>
+      <div class="bar-right">
+        <div id="type-filters" class="filter-strip" data-role="type-filters" aria-label="关系图层与往来类别"></div>
+        <div id="dir-filters" class="filter-strip" data-role="dir-filters" hidden aria-label="收发方向筛选">
+          <button type="button" class="cmd-btn is-active" data-dir="all">全部方向</button>
+          <button type="button" class="cmd-btn" data-dir="out">仅看发出</button>
+          <button type="button" class="cmd-btn" data-dir="in">仅看收到</button>
+        </div>
+
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section id="board-viewport" class="board-viewport" aria-label="机构谱系">
+        <div id="board-canvas" class="board-canvas" data-role="canvas">
+          <div id="edge-layer" aria-label="组织挂图、制度关系和近期往来"></div>
+        </div>
+      </section>
+
+      <aside id="inspector" class="inspector" data-role="inspector" aria-live="polite"></aside>
+    </main>
+  </div>
+</body>
+</html>

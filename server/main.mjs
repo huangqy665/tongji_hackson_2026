@@ -33,8 +33,9 @@ let tail = Promise.resolve();
 // Timer advances and HTTP actions share one ordered stream into the single Lua world.
 function enqueue(work) {
   const result = tail.then(async () => {
-    try { return await work(); }
-    finally { try { publish(); } catch (error) { console.error('状态推送失败', error.message); } }
+    const value = await work();
+    try { publish(); } catch (error) { console.error('状态推送失败', error.message); }
+    return value;
   });
   tail = result.catch(() => {});
   return result;
@@ -158,7 +159,10 @@ async function api(method, url, data) {
       startSimulation();
       return game.state();
     }
-    if (url === '/api/reports') return { ...game.reports, revision: game.snapshot.revision };
+    if (url === '/api/governance') return game.governance();
+    if (url === '/api/reports') return game.fiscalReports();
+    const observation = url.match(/^\/api\/reports\/observations\/(month|year)\/([1-9]\d*)$/);
+    if (observation) return game.reportObservation(observation[1], observation[2]);
     const evidence = url.match(/^\/api\/reports\/(\d+)\/evidence$/);
     if (evidence) return game.reportEvidence(Number(evidence[1]));
     const agent = url.match(/^\/api\/agents\/([\w-]+)$/);
@@ -220,12 +224,20 @@ const mimeTypes = new Map(Object.entries({
   '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp',
   '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2', '.woff': 'font/woff'
+  '.woff2': 'font/woff2', '.woff': 'font/woff',
+  '.md': 'text/plain; charset=utf-8', '.txt': 'text/plain; charset=utf-8'
 }));
 
 async function staticFile(url, response) {
+  // All scenes run in the same world. Keep their directory URLs canonical so
+  // their styles, artwork and scripts can use relative paths.
+  const scene = url.match(/^\/(room|studio|atlas|institutions)(\/?)$/);
+  if (url === '/' || url === '/index.html' || (scene && !scene[2])) {
+    response.writeHead(302, { Location: scene ? '/' + scene[1] + '/' : '/studio/' }).end();
+    return;
+  }
   let filename;
-  try { filename = decodeURIComponent(url === '/' ? '/index.html' : url); }
+  try { filename = scene ? url + 'index.html' : decodeURIComponent(url); }
   catch { throw new RequestError(400, '资源路径无效'); }
   if (filename.includes('\\') || filename.includes('\0') || filename.split('/').some(part => part.startsWith('.'))) {
     throw new RequestError(404, '资源不存在');
@@ -251,15 +263,20 @@ const server = http.createServer(async (request, response) => {
       if (origin && origin !== 'http://' + host) throw new RequestError(403, '仅接受游戏页面的同源请求');
       if (url.pathname === '/api/stream' && request.method === 'GET') {
         response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive' });
-        subscribers.add(response);
+        let heartbeat;
+        response.once('close', () => { clearInterval(heartbeat); subscribers.delete(response); });
         response.on('error', () => dropSubscriber(response));
-        const state = await enqueue(() => { startSimulation(); return game.state(); });
-        sendState(response, JSON.stringify(state));
-        const heartbeat = setInterval(() => {
-          try { sendState(response, JSON.stringify(game.state())); } catch { dropSubscriber(response); }
-        }, 15000);
-        heartbeat.unref();
-        request.on('close', () => { clearInterval(heartbeat); subscribers.delete(response); });
+        await enqueue(() => {
+          if (response.destroyed) return;
+          startSimulation();
+          // Existing subscribers receive any change from starting the simulation.
+          // Join afterwards so this observer gets precisely one committed initial frame.
+          publish();
+          subscribers.add(response);
+          sendState(response, lastPublished);
+          heartbeat = setInterval(() => sendState(response, lastPublished), 15000);
+          heartbeat.unref();
+        });
         return;
       }
       const data = request.method === 'POST' ? await readBody(request) : null;
@@ -280,7 +297,7 @@ const server = http.createServer(async (request, response) => {
 });
 
 try {
-  await game.reset();
+  await game.attach();
   await worker.start();
   if (worker.status !== 'ready') console.error(worker.lastError);
   server.once('error', error => {
