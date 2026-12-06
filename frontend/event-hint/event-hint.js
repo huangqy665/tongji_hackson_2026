@@ -81,6 +81,7 @@
     popoverEl = document.createElement("div");
     popoverEl.className = "evh-popover";
     popoverEl.dataset.eventKey = item.eventKey;
+    popoverEl.dataset.eventId = item.id || "";
     popoverEl.innerHTML = `
       <img class="evh-popover-art" src="${cardSrc(item.eventKey)}" alt="${item.title}">
       <div class="evh-popover-body">
@@ -147,29 +148,46 @@
     renderTrays();
   }
 
-  function isResolvedEvent(ev) {
-    const st = String(ev.status || "").toUpperCase();
-    if (["RECOVERED", "RESOLVED", "CLOSED", "ENDED", "CANCELLED", "EXPIRED"].includes(st)) return true;
-    const kd = String(ev.kind || "").toLowerCase();
+  function isResolvedEvent(ev, brief) {
+    if (!ev || typeof ev !== "object") return false;
+    if (ev.resolved || ev.resolution) return true;
+    const st = String(ev.status || "").toLowerCase();
+    if (["resolved", "closed", "completed", "settled", "recovered", "ended", "cancelled", "expired"].includes(st)) return true;
+    const kd = String(ev.kind || ev.type || "").toLowerCase();
+    if (kd === "world_event_resolved") return true;
     if (/(?:^|_)(recovery|recovered|resolved|ended|closed|expired|cancelled|cleared|lifted)$/.test(kd)) return true;
+    const caseId = ev.incident_id;
+    if (caseId && brief && typeof brief === "object") {
+      const actions = Array.isArray(brief.action_items) ? brief.action_items : [];
+      const act = actions.find((a) => a && a.case_id === caseId);
+      if (act && (act.closed || act.resolved || ["closed", "resolved", "completed", "settled"].includes(String(act.status || "").toLowerCase()))) {
+        return true;
+      }
+      const receipts = Array.isArray(brief.receipts) ? brief.receipts : [];
+      const rec = receipts.find((r) => r && r.case_id === caseId && (r.status === "applied" || r.closed || r.resolved));
+      const opts = act && Array.isArray(act.choices) ? act.choices.filter((c) => c && c.choice_id && c.label && c.enabled !== false) : [];
+      if (rec && !opts.length) return true;
+    }
     const text = String(ev.title || "") + " " + String(ev.summary || "");
     if (/(?:寒潮|洪灾|洪涝|干旱|晚霜|流行病|危机|罢工|故障|欠薪|争料|短缺)[^，。]{0,8}(?:结束|消退|解除|恢复|复工|修复|平息|结案)/.test(text)) return true;
-    if (/已(?:解除|恢复|结束|消退|复工|修复|结案|撤销|到期)/.test(text)) return true;
+    if (/已(?:解决|解除|恢复|结束|消退|复工|修复|结案|撤销|到期)/.test(text)) return true;
     return false;
   }
 
-  function removeRegionEvent(eventKey, regs, incidentId) {
+  function removeRegionEvent(eventKey, regs, evId, incidentId) {
     const targets = regs && regs.length ? regs.filter((r) => ANCHORS[r]) : Object.keys(ANCHORS);
     let changed = false;
     targets.forEach((rid) => {
       const before = activeBuffs[rid].length;
       activeBuffs[rid] = activeBuffs[rid].filter((x) => {
+        if (evId && x.id && x.id === evId) return false;
         if (incidentId && x.incidentId && x.incidentId === incidentId) return false;
-        return x.eventKey !== eventKey;
+        if (eventKey && x.eventKey === eventKey) return false;
+        return true;
       });
       if (activeBuffs[rid].length !== before) changed = true;
     });
-    if (popoverEl && popoverEl.dataset.eventKey === eventKey) {
+    if (popoverEl && ((evId && popoverEl.dataset.eventId === evId) || (eventKey && popoverEl.dataset.eventKey === eventKey))) {
       popoverEl.remove();
       popoverEl = null;
     }
@@ -183,35 +201,41 @@
     }
     if (st.session_id) currentSessionId = st.session_id;
 
+    const brief = st.national_briefing || {};
     const incoming = [];
     if (Array.isArray(st.events)) incoming.push(...st.events);
-    if (st.national_briefing && Array.isArray(st.national_briefing.news)) {
-      incoming.push(...st.national_briefing.news);
-    }
+    if (Array.isArray(brief.news)) incoming.push(...brief.news);
 
     incoming.forEach((ev) => {
-      if (!ev || !ev.id || seenIds.has(ev.id)) return;
-      seenIds.add(ev.id);
+      if (!ev || typeof ev !== "object") return;
+      const evId = ev.id || ev.event_id || null;
       const key =
         (ev.family && luaEventMap[ev.family]) ||
         (ev.kind && luaEventMap[ev.kind]) ||
-        (ev.type && luaEventMap[ev.type]);
-      if (!key || !worldEventsByKey[key]) return;
-      const meta = worldEventsByKey[key];
+        (ev.type && luaEventMap[ev.type]) ||
+        null;
+      const meta = key ? worldEventsByKey[key] : null;
       let regs = [];
       if (Array.isArray(ev.affected_regions) && ev.affected_regions.length) {
         regs = ev.affected_regions;
       } else if (ev.region && ANCHORS[ev.region]) {
         regs = [ev.region];
-      } else {
+      } else if (meta) {
         regs = [meta.defaultRegion || "agricultural"];
       }
-      if (isResolvedEvent(ev)) {
-        removeRegionEvent(key, regs, ev.incident_id || null);
+
+      if (isResolvedEvent(ev, brief)) {
+        if (evId) seenIds.add(evId);
+        removeRegionEvent(key, regs, ev.event_id || evId, ev.incident_id || null);
         return;
       }
+
+      if (!evId || seenIds.has(evId)) return;
+      seenIds.add(evId);
+      if (!key || !meta) return;
+
       showRegionEvent({
-        id: ev.id,
+        id: evId,
         incidentId: ev.incident_id || null,
         eventKey: key,
         title: ev.title || meta.label,
@@ -223,8 +247,21 @@
     });
   }
 
+  function closePopover() {
+    if (popoverEl) { popoverEl.remove(); popoverEl = null; }
+  }
+
+  function watchMapVisibility() {
+    const mapView = document.getElementById("view-map");
+    if (!mapView) return;
+    const sync = () => { if (mapView.hidden) closePopover(); };
+    new MutationObserver(sync).observe(mapView, { attributes: true, attributeFilter: ["hidden"] });
+    sync();
+  }
+
   async function init() {
     window.addEventListener("game-state", (e) => processState(e.detail));
+    watchMapVisibility();
     if (window.GameUI && typeof window.GameUI.subscribe === "function") {
       try {
         window.GameUI.subscribe((vm) => {
