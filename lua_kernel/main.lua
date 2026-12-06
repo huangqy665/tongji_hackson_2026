@@ -123,6 +123,9 @@ local function run_player_cmd(cmd)
   if type(cmd) ~= "table" or type(cmd.type) ~= "string" then
     return { ok = false, reason = "invalid_player_command" }
   end
+  if cmd.type == "request_warehouse_audit" or cmd.type == "request_batch_delivery" or cmd.type == "national_event_decision" then
+    return require("world.events").player_command(W,cmd)
+  end
   if cmd.type == "assign_office" then
     return require('governance.public').assign(W, cmd.request_id, cmd.person_id, cmd.office_id)
   end
@@ -152,6 +155,13 @@ function Kernel.enqueue_player_command(cmd)
   if parsed.type == "credit" then
     return JSON.encode({ ok = false, reason = "credit_not_player_command" })
   end
+  if parsed.type=='national_event_decision' then
+    if not require('world.national_briefing').validate_command(parsed) then
+      return JSON.encode({ok=false,reason='invalid_national_command'})
+    end
+    -- Copy before queueing: callers cannot mutate an already validated command.
+    parsed={type=parsed.type,case_id=parsed.case_id,choice_id=parsed.choice_id,request_id=parsed.request_id}
+  end
   if parsed.type == "assign_office" then
     local result=run_player_cmd(parsed)
     result.command_id=parsed.command_id or parsed.request_id; result.command_type=parsed.type
@@ -159,6 +169,14 @@ function Kernel.enqueue_player_command(cmd)
   end
   if parsed.type == "arbitrate" and parsed.arbiter_id ~= nil and parsed.arbiter_id ~= "player_leader" then
     return JSON.encode({ ok = false, reason = "invalid_player_arbiter" })
+  end
+  if parsed.type == "arbitrate" or parsed.type == "request_warehouse_audit"
+    or parsed.type == "request_batch_delivery" or parsed.type == "national_event_decision" then
+    local reason = Ledger.external_request_error(W, parsed.request_id)
+    if reason then
+      if reason == "reserved_event_request_id" and parsed.type ~= "arbitrate" then reason = "invalid_case_request" end
+      return JSON.encode({ok=false, reason=reason})
+    end
   end
   if W.paused then
     W.ledger.player_queue[#W.ledger.player_queue + 1] = parsed
@@ -201,7 +219,7 @@ function Kernel.set_paused(flag)
         result = protected(DecisionTree.counter_proposal, W, item.request_id, item.actor_id, item.proposal_id, item.new_amount)
       elseif item.type == "credit" then
         result = protected(Credit.run_queued, W, item)
-      elseif item.type == "assign_office" or item.type == "submit_decree" or item.type == "confirm_decree" then
+      elseif item.type == "assign_office" or item.type == "submit_decree" or item.type == "confirm_decree" or item.type == "national_event_decision" or item.type == "request_warehouse_audit" or item.type == "request_batch_delivery" then
         result = { ok = false, reason = "player_command_in_ai_queue" }
       elseif item.type == "invalid_queue_item" then
         result = { ok = false, reason = "invalid_queue_item" }
@@ -379,7 +397,9 @@ end
 -- Additive read interfaces; eagerly load while the host sets the kernel cwd.
 local Reports = require('world.reports')
 function Kernel.get_player_report(options)
-  return JSON.encode(Reports.player_report(W, as_table(options)))
+  local report=Reports.player_report(W, as_table(options))
+  report.casework=require("world.event_runtime").player(W)
+  return JSON.encode(report)
 end
 
 function Kernel.get_trace(query, agent_id)
@@ -391,6 +411,9 @@ function Kernel.wake_agent(agent_id)
   if not agent then return JSON.encode({ok=false,reason='unknown_agent'}) end
   if agent.active and W.pending_wakeups[agent_id] then return JSON.encode({ok=true,agent_id=agent_id,idempotent_hit=true}) end
   return JSON.encode(require('agents.actions').wake(W,agent_id))
+end
+function Kernel.get_world_events(viewer_id, after_cursor, limit)
+  return JSON.encode(require('world.events').read(W,viewer_id,after_cursor,limit))
 end
 function Kernel.get_events(cursor,limit)
   return JSON.encode(require('world.events').page(W,cursor,limit))

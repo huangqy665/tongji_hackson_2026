@@ -108,12 +108,17 @@ function M.positions(w,actor)
     debt=w.accounts[actor].debt or 0,receivable=w.accounts[actor].loan_assets or 0}
 end
 function M.command(w,op,request,actor,reference,amount)
-  if type(request)~='string' or #request==0 or #request>128 then return reject('invalid_request') end
+  if type(request)~='string' or #request==0 or #request>128 or request:find('%c') then return reject('invalid_request') end
+  local reserved=Ledger.external_request_error(w,request)
+  if reserved then return reject(reserved) end
   local ok,reason=shape(w,op,actor,reference,amount); if not ok then return reject(reason) end
   local old=w.credit.requests[request]
   if old then
     if old.operation~=op or old.actor~=actor or old.reference~=reference or old.amount~=amount then return reject('request_conflict') end
     local result=V.copy(old.result); result.idempotent_hit=true; return result
+  end
+  if w.ledger.by_request_id[request] or (w.ledger.decision_requests or {})[request] then
+    return reject('request_id_conflict')
   end
   if w.paused then
     w.ledger.ai_queue[#w.ledger.ai_queue+1]={type='credit',operation=op,request_id=request,actor_id=actor,reference=reference,amount=amount}
@@ -129,10 +134,10 @@ function M.command(w,op,request,actor,reference,amount)
       w.credit.seq=w.credit.seq+1; local id='credit_'..w.credit.seq
       local p={id=id,lender=BANK,borrower=BORROWER,amount=choices[reference],interest=0,status='PENDING'}
       w.credit.proposals[id]=p; result={ok=true,proposal=V.copy(p),proposal_id=id}
-      Events.emit(w,{type='credit_proposed',sender=actor,receiver=BANK,proposal_id=id,payload=V.copy(p),summary='民营企业提交贷款申请'})
+      Events.emit(w,{type='credit_proposed',sender=actor,receiver=BANK,visibility='private',proposal_id=id,payload=V.copy(p),summary='民营企业提交贷款申请'})
     elseif op=='decline' then
       existing.status='REJECTED'; result={ok=true,proposal_id=existing.id,status='REJECTED'}
-      Events.emit(w,{type='credit_rejected',sender=actor,receiver=BORROWER,proposal_id=existing.id,summary='银行拒绝贷款申请'})
+      Events.emit(w,{type='credit_rejected',sender=actor,receiver=BORROWER,visibility='private',proposal_id=existing.id,summary='银行拒绝贷款申请'})
     else
       local ledger_request='credit:'..op..':'..request
       if w.ledger.by_request_id[ledger_request] then return reject('ledger_request_conflict') end
@@ -141,7 +146,7 @@ function M.command(w,op,request,actor,reference,amount)
       if not result.ok then return result end
       result.ledger_entry.visibility='private'; result.ledger_id=result.ledger_entry.id; result.proposal_id=existing.id
       if op=='confirm' then existing.status='FUNDED'; existing.confirmation=V.copy(result) end
-      Events.emit(w,{type=op=='confirm' and 'loan_issued' or 'loan_repaid',sender=actor,
+      Events.emit(w,{type=op=='confirm' and 'loan_issued' or 'loan_repaid',sender=actor,visibility='private',
         receiver=actor==BANK and BORROWER or BANK,proposal_id=existing.id,ledger_id=result.ledger_id,
         summary=op=='confirm' and '银行已确认贷款并完成放款' or '借款方已偿还贷款本金'})
     end

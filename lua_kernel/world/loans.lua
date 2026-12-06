@@ -20,7 +20,7 @@ function M.issue(w,o)
   if not balance(w.accounts[o.lender].loan_assets) or not balance(w.accounts[o.borrower].debt) then return reject('invalid_loan_balances') end
   if (w.loans or {})[o.id] or w.ledger.by_request_id[o.request_id] then return reject('duplicate_loan') end
   local permitted,why=authorized(w,o.lender,o.borrower,'loan'); if not permitted then return reject(why) end
-  local result=L.commit_atomic(w,{request_id=o.request_id,actor=o.lender,target=o.borrower,type='loan',
+  local result=L.commit_atomic(w,{request_id=o.request_id,actor=o.lender,target=o.borrower,type='loan',visibility='private',scope={o.lender,o.borrower},
     transfers={{from=o.lender,to=o.borrower,resource='money',amount=o.amount}}})
   if result.ok then
     w.loans=w.loans or {}; w.loans[o.id]={lender=o.lender,borrower=o.borrower,outstanding=o.amount}
@@ -37,13 +37,15 @@ function M.repay(w,o)
     or (w.accounts[loan.lender].loan_assets or 0)<o.amount or (w.accounts[loan.borrower].debt or 0)<o.amount then return reject('invalid_loan_balances') end
   if w.ledger.by_request_id[o.request_id] then return reject('duplicate_repayment') end
   local permitted,why=authorized(w,loan.borrower,loan.lender,'loan_repayment'); if not permitted then return reject(why) end
-  local result=L.commit_atomic(w,{request_id=o.request_id,actor=loan.borrower,target=loan.lender,type='loan_repayment',
+  local result=L.commit_atomic(w,{request_id=o.request_id,actor=loan.borrower,target=loan.lender,type='loan_repayment',visibility='private',scope={loan.borrower,loan.lender},
     transfers={{from=loan.borrower,to=loan.lender,resource='money',amount=o.amount}}})
   if result.ok then
     local function sub(x) return math.floor((x-o.amount)*100+0.5)/100 end
     loan.outstanding=sub(loan.outstanding)
     local a,b=w.accounts[loan.lender],w.accounts[loan.borrower]
     a.loan_assets=sub(a.loan_assets); b.debt=sub(b.debt)
+    local p=w.credit and w.credit.proposals[o.id]
+    if p then p.repaid=math.floor((p.amount-loan.outstanding)*100+0.5)/100 end
     result.ledger_entry.loan_delta={id=o.id,lender=loan.lender,borrower=loan.borrower,principal=-o.amount}
   end
   return result

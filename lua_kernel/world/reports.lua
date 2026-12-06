@@ -30,10 +30,24 @@ function M.decree_visible(w, d, id)
 end
 local function visible(w, e, id)
   if e.status ~= 'COMMITTED' then return false end
+  -- The stocktake is private. Signed claims and released audit evidence have
+  -- their own scoped view. A guessed ledger ID must never reveal a sealed count.
+  if (e.conditions or {}).world_event_module=='disclosure' then return id=='ministry_agriculture' end
+  -- The timeline may announce a credit review. Its closing receipt, the
+  -- original loan and repayments are bilateral, just like credit_positions.
+  -- This check precedes the general central-ledger visibility rule.
+  if e.visibility=='private' and (e.type=='loan' or e.type=='loan_repayment' or
+      (e.conditions or {}).private_credit_review) then
+    if e.actor==id or e.target==id then return true end
+    for _,party in ipairs(e.scope or {}) do if party==id then return true end end
+    return false
+  end
   if id == 'player_leader' then return true end
   local p = Authority.get_visibility_profile(w, id)
   if p.macro_clearance == 'central' or e.actor == id or e.target == id then return true end
   for _, a in ipairs(e.scope or {}) do if a == id then return true end end
+  -- Supervising an account does not make a local role party to its private dealings.
+  if e.visibility=='private' then return false end
   for _, a in ipairs(p.accounts) do if (e.resource_delta or {})[a] then return true end end
   return false
 end
@@ -41,6 +55,12 @@ function M.entry(w, e, id)
   if not visible(w, e, id) then return nil end
   local r = {}
   for _, k in ipairs({'id','ledger_id','tick','date','actor','target','type','status','plan_id','proposal_id','reservation_id','approval_ledger_id','parent_event_id','decree_id','decree_version','authority_ref','time_cost'}) do r[k] = e[k] end
+  -- Only share links on event receipts already visible to this reader.
+  local published=w.world_events and w.world_events.receipt_index[e.id]
+  if published and e.source and e.cause_event_id and e.effect_id and (e.visibility=='public'
+      or (published.family~='grain_storage' and (id==e.actor or id==e.target))) then
+    for _,k in ipairs({'source','cause_event_id','effect_id','request_id'}) do r[k]=copy(e[k]) end
+  end
   r.resource_delta = {}
   local allowed = {}
   local p = Authority.get_visibility_profile(w, id)
@@ -138,8 +158,38 @@ function M.player_report(w, opts)
     current={source_id='world.state:'..w.tick,from_tick=w.tick,to_tick=w.tick,food_shortage=w.macro.food_shortage,treasury_balance=w.accounts.national_treasury.money,treasury_available=Ledger.get_available_balance(w,'national_treasury','money')},
     annual_observations=years,monthly_observations=copy(c.months),player_goals=M.tail(goals,M.limit(opts.limit)),total_player_goals=#goals,
     historical_samples=require('world.chronicle').report(w),
+    national_briefing=require('world.national_briefing').report(w),
     historical_samples_location='historical_samples.months / historical_samples.years; source_id resolves via get_trace. Legacy observations retain their original meaning.',
     evidence_gaps={'Historical samples begin with instrumented settled ticks; no backfilled daily estimates.', 'Fiscal flows and balances do not establish future solvency.', 'Goal references identify observed active decrees, not proven causes or numeric success thresholds.'}}
+end
+-- Separate administrative channel: only source-linked central approvals and
+-- personally issued, confirmed decrees. Never a projection of the local feed.
+function M.administrative_receipt(w,e)
+  if e.family or e.cursor or e.visibility=='private' then return nil end
+  if e.decree_id and (e.type=='decree_activated' or e.type=='decree_effective' or e.type=='decree_expired') then
+    local d=w.decrees.by_id[e.decree_id]
+    if d and d.version>0 and d.issuer=='player_leader' then return copy(e) end
+  end
+  if e.type~='plan_completed' then return nil end
+  local c=index(w)
+  local a=c.ids[e.approval_ledger_id]
+  local paid=c.ids[e.ledger_id]
+  if a and a.status=='COMMITTED' and
+      ((a.actor=='ministry_finance' and a.type=='budget_allocation') or
+       (a.actor=='central_finance_comm' and a.type=='admin_execution')) and
+      paid and paid.status=='COMMITTED' and paid.plan_id==e.plan_id and
+      paid.proposal_id==e.proposal_id and paid.approval_ledger_id==a.id then
+    return copy(e)
+  end
+end
+function M.administrative_receipts(w,events)
+  local out={}
+  for _,e in ipairs(events) do
+    local row=M.administrative_receipt(w,e)
+    if row then out[#out+1]=row end
+  end
+  if #out==0 then setmetatable(out,{__index={__is_array=true}}) end
+  return out
 end
 function M.trace(w, query, id)
   query=query or {}; id=id or 'player_leader'
@@ -153,7 +203,8 @@ function M.trace(w, query, id)
     end
   end
   local function event_visible(e)
-    if id=='player_leader' then return true end
+    if id=='player_leader' and (query.plan_id or query.proposal_id or query.decree_id) and M.administrative_receipt(w,e) then return true end
+    if id=='player_leader' or e.cursor then return require('world.national_briefing').project(w,e,id)~=nil end
     if e.ledger_id then return c.ids[e.ledger_id] and M.entry(w,c.ids[e.ledger_id],id)~=nil end
     if e.decree_id then local d=w.decrees.by_id[e.decree_id]; return d and M.decree_visible(w,d,id) end
     if e.type=='monthly_report' or e.type=='annual_budget' then return true end
@@ -167,7 +218,18 @@ function M.trace(w, query, id)
       or (not query.event_id and ((query.plan_id and e.plan_id==query.plan_id)
       or (query.decree_id and e.decree_id==query.decree_id)
       or (query.proposal_id and e.proposal_id==query.proposal_id)))) and event_visible(e) then
-      events[#events+1]=copy(e)
+      events[#events+1]=require('world.national_briefing').project(w,e,id) or copy(e)
+    end
+  end
+  -- Commands may emit between ticks; their public trace must work before the
+  -- next daily chronicle drain, under exactly the same visibility predicate.
+  if query.event_id and #events==0 then
+    for _,e in ipairs(w.world_events.feed) do
+      if e.id==query.event_id then
+        local row=require('world.national_briefing').project(w,e,id)
+        if row then events[1]=row end
+        break
+      end
     end
   end
   if query.event_id then

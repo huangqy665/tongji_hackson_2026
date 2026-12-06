@@ -181,10 +181,12 @@ function M.step_tick(world)
       paused = true,
       snapshot = World.build_snapshot(world),
       events = {},
+      administrative_receipts = require('world.reports').administrative_receipts(world,{}),
       woken_agents = {}
     }
   end
 
+  local receipt_start = world.administrative_receipt_cursor or 0
   world.tick = world.tick + 1
   Contracts.expire_proposals(world)
   world.date = World.format_date(world.tick)
@@ -194,6 +196,7 @@ function M.step_tick(world)
   Decree.activate_scheduled_decrees(world, tick_events)
 
   -- 1. 推进多日专项计划（分期核销国库预留单）
+  require("world.events").step(world, tick_events)
   advance_active_plans(world, tick_events)
 
   -- 2. 原料市场采购流通
@@ -206,8 +209,18 @@ function M.step_tick(world)
   local shortage, avg_sat = run_consumption(world, tick_events)
 
   -- 5. 日历事件（每 30 天月报/发薪/征税，每 360 天年度预算）
+  -- Settle the harvested crop and voluntary trades before the monthly accounts
+  -- close; the arrears detector needs the actual payroll entries just written.
+  world.macro.industrial_output=round2(ind_out)
+  world.macro.agricultural_output=round2(agri_out)
+  world.macro.food_shortage=shortage
+  require('world.events').after_day(world,tick_events,'operating')
+  agri_out=world.macro.agricultural_output
   run_calendar_events(world, tick_events)
   avg_sat = Rules.settle_welfare(world)
+  -- Pressure detection requires settled welfare and actual calendar receipts.
+  -- Drain its outbox before wake detection and the daily chronicle.
+  require('world.events').after_day(world,tick_events,'payroll')
 
   -- 6. 宏观指标汇总（折算年化/日度实时指标）
   world.macro.treasury_balance = round2(world.accounts.national_treasury.money)
@@ -224,12 +237,24 @@ function M.step_tick(world)
   -- 8. 低频唤醒检测
   local woken = detect_woken_agents(world)
 
-  require('world.chronicle').settle(world, tick_events)
+  -- Regional events are already stored, including commands issued before this day.
+  -- Only unstored team/calendar rows need the chronicle append path.
+  local chronicle_events={}
+  for _,e in ipairs(tick_events) do
+    if not e.cursor then chronicle_events[#chronicle_events+1]=e end
+  end
+  require('world.chronicle').settle(world, chronicle_events)
+  require('world.events').normalize(world)
 
+  local receipt_events={}
+  for i=receipt_start+1,#world.events do receipt_events[#receipt_events+1]=world.events[i] end
+  world.administrative_receipt_cursor=#world.events
+  local receipts=require('world.reports').administrative_receipts(world,receipt_events)
   return {
+    administrative_receipts = receipts,
     paused = false,
     snapshot = World.build_snapshot(world),
-    events = tick_events,
+    events = require('world.events').filter(world,tick_events,'player_leader'),
     woken_agents = woken
   }
 end

@@ -163,6 +163,7 @@ function M.new_world(seed)
     world.accounting_totals.initial.production_goods = world.accounting_totals.initial.production_goods + acc.production_goods
   end
 
+  require("world.events").initialize(world)
   return world
 end
 
@@ -231,6 +232,27 @@ local function is_entry_visible(entry, agent_id, profile)
   return false
 end
 
+-- Pure regional projection: household food and facility-owner production only.
+-- No account enumeration, private crop lots, or third-party holdings.
+function M.project_region_inventory(world, region_id)
+  local households = {"class_workers", "class_farmers", "admin_commercial_pool"}
+  for i, rid in ipairs(world.region_order) do
+    if rid == region_id then
+      local owners = {survival_goods=households[i],
+        production_goods=world.facilities[world.facility_order[i]].owner_id}
+      local out, free, held = {}, {}, {}
+      for resource, account in pairs(owners) do
+        local physical = world.accounts[account][resource] or 0
+        local available = Ledger.get_available_balance(world, account, resource)
+        out[resource] = physical
+        free[resource] = available
+        held[resource] = math.floor((physical-available)*100+0.5)/100
+      end
+      return out,free,held
+    end
+  end
+end
+
 -- 严格权限视野过滤生成器（红线 2）
 function M.build_agent_view(world, agent_id, history_limit)
   local Reports = require('world.reports')
@@ -259,16 +281,14 @@ function M.build_agent_view(world, agent_id, history_limit)
   for _, rid in ipairs(profile.regions) do
     local r = world.regions[rid]
     if r then
+      local inventory,free,held=M.project_region_inventory(world,rid)
       visible_regions[rid] = {
         name = r.name,
         population = r.population,
         satisfaction = r.satisfaction,
         economy = Reports.copy(r.economy),
         food_shortage = r.food_shortage,
-        inventory = {
-          survival_goods = r.inventory.survival_goods,
-          production_goods = r.inventory.production_goods
-        }
+        inventory = inventory, inventory_available = free, inventory_reserved = held
       }
     end
   end
@@ -305,6 +325,7 @@ function M.build_agent_view(world, agent_id, history_limit)
     agent_name = agent.name,
     context = context,
     clearance = profile.macro_clearance,
+    event_context = require("world.event_runtime").views(world,agent_id),
     tick = world.tick,
     date = world.date,
     visible_state = {
@@ -326,16 +347,15 @@ function M.build_snapshot(world)
   local regions_out = {}
   for _, rid in ipairs(world.region_order) do
     local r = world.regions[rid]
+    local inventory,free,held=M.project_region_inventory(world,rid)
     regions_out[#regions_out + 1] = {
       id = r.id,
       name = r.name,
       population = r.population,
       satisfaction = r.satisfaction,
       food_shortage = r.food_shortage,
-      inventory = {
-        survival_goods = r.inventory.survival_goods,
-        production_goods = r.inventory.production_goods
-      }
+      daily_food_requirement = r.daily_food_requirement,
+      inventory = inventory, inventory_available = free, inventory_reserved = held
     }
   end
 

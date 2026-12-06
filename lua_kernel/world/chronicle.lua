@@ -36,17 +36,21 @@ function M.settle(w, events)
   if w.tick>horizon then return end
   local h=w.chronicle
   if not h then
-    h={version=1,target_days=horizon,months={},years={},sample_count=0}; w.chronicle=h
+    h={version=1,target_days=horizon,months={},years={},sample_count=0,ledger_cursor=0}; w.chronicle=h
   end
   if w.tick<1 or (h.last_tick and w.tick<=h.last_tick) then return end
   local s={food_consumed=0,food_shortage=0,treasury_inflow=0,treasury_outflow=0,ledger_count=0}
   for _,rid in ipairs(w.region_order) do s.food_shortage=s.food_shortage+w.regions[rid].food_shortage end
+  -- The ledger is append-only. Opening stocks/equity belong to accounting_totals.initial
+  -- (world.new_world), not operating entries. Include even pre-first-step commands.
+  -- Entries appended after a close belong to the NEXT daily sample/month/year,
+  -- regardless of their tick; never reopen a closed period or the ten-year horizon.
   -- Only settled committed burns count as fulfilled demand.
-  for i=#w.ledger.entries,1,-1 do
+  local ledger_end=#w.ledger.entries
+  for i=(h.ledger_cursor or 0)+1,ledger_end do
     local e=w.ledger.entries[i]
-    if e.tick<w.tick then break end
-    if e.tick==w.tick and e.status=='COMMITTED' then
-      s.first_ledger_id=e.id; s.last_ledger_id=s.last_ledger_id or e.id; s.ledger_count=s.ledger_count+1
+    if e.status=='COMMITTED' then
+      s.first_ledger_id=s.first_ledger_id or e.id; s.last_ledger_id=e.id; s.ledger_count=s.ledger_count+1
       for _,b in ipairs(e.mints_burns or {}) do
         if b.reason=='population_consumption' and b.resource=='survival_goods' then s.food_consumed=s.food_consumed-b.delta end
       end
@@ -70,6 +74,7 @@ function M.settle(w, events)
       periods[n]=a
     end
     a.to_tick=w.tick; a.sample_count=a.sample_count+1
+    a.first_ledger_id=a.first_ledger_id or s.first_ledger_id
     a.last_ledger_id=s.last_ledger_id or a.last_ledger_id
     a.last_active_goals=copy(active)
     for k,v in pairs(s) do if type(v)=='number' then a.sums[k]=(a.sums[k] or 0)+v end end
@@ -79,11 +84,11 @@ function M.settle(w, events)
     a.complete=a.sample_count==days
   end
   aggregate(h.months,'month',w.days_per_month); aggregate(h.years,'year',w.days_per_year)
-  h.sample_count=h.sample_count+1; h.last_tick=w.tick
+  h.sample_count=h.sample_count+1; h.last_tick=w.tick; h.ledger_cursor=ledger_end
 end
 function M.report(w)
   local h=copy(w.chronicle or {version=1,target_days=10*w.days_per_year,sample_count=0,months={},years={}})
-  h.method='Settled daily samples: demand = committed population consumption + settled regional shortage; ratio = summed consumption / summed demand. Means are day-weighted stock/rate samples, fiscal flows are net treasury deltas per committed entry. Goal references are period endpoints, not causal attribution.'
+  h.method='Settled daily samples: demand = committed population consumption + settled regional shortage; ratio = summed consumption / summed demand. Means are day-weighted stock/rate samples, fiscal flows are net treasury deltas per committed entry. Append-only ledger cursor counts each entry once; post-close entries enter the next sample and period, even when stamped with the previous tick. Opening stocks/equity are the initial accounting baseline, not operating flows. Samples close at days 1..3600 (ten game years); later entries do not reopen them. Goal references are period endpoints, not causal attribution.'
   return h
 end
 return M

@@ -53,9 +53,46 @@ local function check_candidate(world, candidate, agent_id)
   payload.actor_id = agent_id
   payload.target_id = payload.receiver
   payload.action_type = candidate.action_type
-  if candidate.action_type=='budget_allocation' and (payload.fiscal_spend or 0)<=0 then return false,'no_available_budget' end
+  -- Fixed regional choices check their own funding and permissions in their owning module.
+  if candidate.action_type=='budget_allocation' and not payload.world_event_module and (payload.fiscal_spend or 0)<=0 then return false,'no_available_budget' end
   local ok, reason = Actions.check(world, world.agents[agent_id], candidate)
   if not ok then return false, reason end
+  if payload.material_purchase then
+    if agent_id ~= "private_enterprise" or payload.receiver ~= "soe_enterprise" then
+      return false, "invalid_material_purchase"
+    end
+    local facility = world.facilities[payload.facility_id]
+    if not facility or facility.owner_id ~= agent_id then return false, "invalid_investment_facility" end
+    local price = math.floor(1.2 * world.macro.price_index * 100 + 0.5) / 100
+    if not valid_amount(price) or price <= 0 or payload.unit_price ~= price then return false, "stale_material_price" end
+    if not valid_amount(payload.quantity) or payload.quantity <= 0 or payload.quantity > 9
+      or payload.cost ~= math.floor(payload.quantity * price * 100 + 0.5) / 100 or payload.cost <= 0 then
+      return false, "invalid_material_terms"
+    end
+    -- Both directions require actual authorization; buying is not authority to seize stock.
+    local allowed, why = Authority.check_permission(world, payload.receiver, "resource_transfer", agent_id)
+    if not allowed then return false, why end
+    payload.from=agent_id; payload.to=payload.receiver; payload.resource="money"
+    payload.amount=payload.cost; payload.fiscal_spend=payload.cost; payload.region=facility.region_id
+    allowed, why = Authority.check_hard_constraints(world, {
+      actor_id=payload.receiver, target_id=agent_id, receiver=agent_id, action_type="resource_transfer",
+      from=payload.receiver,to=agent_id,resource="production_goods",amount=payload.quantity,region="industrial"})
+    if not allowed then return false, why end
+    if Ledger.get_available_balance(world, payload.receiver, "production_goods") + 1e-6 < payload.quantity then
+      return false, "insufficient_material_stock"
+    end
+    if Ledger.get_available_balance(world, agent_id, "money") + 1e-6 < payload.cost then
+      return false, "insufficient_purchase_funds"
+    end
+  end
+  if candidate.action_type == "produce_invest" and payload.mode == "expand" then
+    local investment = payload.invest_money
+    if not valid_amount(investment) or investment <= 0 then return false, "invalid_expansion_amount" end
+    local materials = Projects.materials_for(investment)
+    if Ledger.get_available_balance(world, agent_id, "production_goods") + 1e-6 < materials then
+      return false, "insufficient_materials_for_expansion"
+    end
+  end
   return Authority.check_hard_constraints(world, payload)
 end
 
@@ -264,6 +301,17 @@ local function build_generic_candidates(world, agent)
     end
     if not facility or facility.owner_id ~= agent.id then return {Actions.report_candidate(world, agent)} end
     local facility_id = facility.id
+    if agent.id == "private_enterprise" then
+      local need = math.ceil(math.min(20, avail) * 0.45 * 100 - 1e-8) / 100
+      local missing = math.ceil((need - Ledger.get_available_balance(world, agent.id, "production_goods")) * 100 - 1e-8) / 100
+      local price = math.floor(1.2 * world.macro.price_index * 100 + 0.5) / 100
+      if missing > 0 then
+        list[#list + 1] = {candidate_id="cand_buy_private_materials", action_type="resource_transfer",
+          label="按原料市场价格采购扩产缺料", params={material_purchase=true,
+            receiver="soe_enterprise", facility_id=facility_id, quantity=missing,
+            unit_price=price, cost=math.floor(missing * price * 100 + 0.5) / 100}}
+      end
+    end
     local material_balance=Ledger.get_available_balance(world,agent.id,'production_goods')
     local feasible=math.floor(math.min(20,avail,material_balance/0.45)*100+1e-6)/100
     if feasible >= 0.01 then
@@ -346,6 +394,8 @@ function M.generate_candidates(world, agent_id, build_agent_view_fn)
     for _,c in ipairs(candidates) do credit_candidates[#credit_candidates+1]=c end
     candidates=credit_candidates
   end
+  require("world.events").append_candidates(world, agent_id, candidates)
+  require("world.event_runtime").candidates(world,agent_id,candidates)
   world.candidate_batch_seq = (world.candidate_batch_seq or 0) + 1
   local batch_id = world.candidate_batch_seq
   local batch = { candidates = {}, rejected = {} }
@@ -511,9 +561,31 @@ function M.execute_candidate(world, request_id, agent_id, candidate_id, version_
 
   if cand.action_type=='plan_review' then return Projects.execute(world,request_id,agent_id,cand.params) end
   if cand.params.credit_operation then return Credit.execute_candidate(world,request_id,agent_id,cand) end
+  if cand.params.world_event_module then
+    return require("world.events").act(world,request_id,agent_id,cand)
+  end
+  if cand.params.event_response == "deliver_now" then
+    return require("world.events").respond(world, request_id, agent_id, cand.params.event_id)
+  end
 
   if cand.params.role_report or cand.params.subscription then
     return Actions.execute(world, request_id, agent, cand)
+  end
+
+  if cand.params.material_purchase then
+    local p = cand.params
+    local _, buyer_ref = Authority.check_permission(world, agent_id, "resource_transfer", p.receiver)
+    local _, seller_ref = Authority.check_permission(world, p.receiver, "resource_transfer", agent_id)
+    local result = Ledger.commit_atomic(world, {request_id=request_id, actor=agent_id, target=p.receiver,
+      type="resource_transfer", plan_id=candidate_id, method="voluntary_trade",
+      authority_ref=buyer_ref .. "," .. seller_ref, conditions=copy(p), time_cost=1,
+      transfers={{from=p.receiver, to=agent_id, resource="production_goods", amount=p.quantity},
+        {from=agent_id, to=p.receiver, resource="money", amount=p.cost}}, summary=cand.label})
+    if result.ok and not result.idempotent_hit then
+      local revenue = world.monthly_acc.revenue_by_account
+      revenue[p.receiver] = math.floor(((revenue[p.receiver] or 0) + p.cost) * 100 + 0.5) / 100
+    end
+    return result
   end
 
   -- A. 预算分配：创建跨时间步 LOCKED 预留单（可用余额立刻锁减，账面余额随 30 天项目进度分期核销）
@@ -707,7 +779,8 @@ function M.execute_candidate(world, request_id, agent_id, candidate_id, version_
           utilized = utilized + item.capacity * item.utilization
         end
       end
-      report = { region_id = region.id, inventory = copy(region.inventory), food_shortage = region.food_shortage,
+      local stock,free,held = require("world.world").project_region_inventory(world,region.id)
+      report = { region_id=region.id,inventory=stock,inventory_available=free,inventory_reserved=held,food_shortage=region.food_shortage,
         utilization = capacity > 0 and utilized / capacity or 0 }
       summary = string.format("%s：生活物资 %.2f，生产物资 %.2f，产能利用率 %.2f%%，短缺 %.2f", agent.name,
         report.inventory.survival_goods, report.inventory.production_goods, report.utilization * 100, report.food_shortage)
@@ -737,7 +810,7 @@ function M.execute_candidate(world, request_id, agent_id, candidate_id, version_
     if res.ok and cand.params.labor_effort then
       world.regions[cand.params.home_region].labor_effort = cand.params.labor_effort
     end
-    if res.ok and facility then facility.capacity = facility.capacity + investment * 0.15 end
+    if res.ok and not res.idempotent_hit and facility then facility.capacity = facility.capacity + investment * 0.15 end
     return res
   end
 end
@@ -928,9 +1001,18 @@ end
 -- Failed and queued attempts do not claim a key; resumed commands use this same gate.
 local function bind_request(operation, execute, describe)
   return function(world, request_id, actor, ...)
+    -- Reject before decisions create proposals, reservations or queued work.
+    local reason = Ledger.external_request_error(world, request_id)
+    if reason then return {ok=false, reason=reason} end
     local intent = describe(...)
     intent.operation, intent.actor = operation, actor
     local store = world.ledger
+    -- Direct credit commands share external intent keys with Jev decisions.
+    -- A credit replay from this gateway already has a decision receipt below.
+    if (world.credit and world.credit.requests[request_id])
+      and not (store.decision_requests or {})[request_id] then
+      return {ok=false,reason='request_id_conflict'}
+    end
     store.decision_requests = store.decision_requests or {}
     if request_id and (store.decision_requests[request_id] or store.by_request_id[request_id]) then
       local saved = store.decision_requests[request_id]

@@ -48,8 +48,9 @@ end
 local function event(w,actor,p,kind,reason,extra)
   local e={type=kind,tick=w.tick,actor=actor,sender=actor,receivers={actor,'ministry_finance'},
     plan_id=p.plan_id,proposal_id=p.proposal_id,reservation_id=p.reservation_id,
-    status=p.status,reason=reason,summary=reason or kind,payload=extra}
-  Events.emit(w,e)
+    status=p.status,reason=reason,summary=reason or kind,payload=extra,
+    ledger_id=extra and extra.ledger_id,approval_ledger_id=p.approval_ledger_id}
+  return Events.emit(w,e)
 end
 local function block(w,actor,p,reason,kind)
   if p.status~='BLOCKED' or p.blocked_reason~=reason then
@@ -136,6 +137,10 @@ function M.candidates(w,actor)
   return out
 end
 function M.check(w,actor,params)
+  local allowed,reason=A.check_permission(w,actor,'plan_review',actor)
+  if not allowed then return false,reason end
+  allowed,reason=A.check_hard_constraints(w,{actor_id=actor,target_id=actor,action_type='plan_review'})
+  if not allowed then return false,reason end
   local p=M.find(w,actor,params.plan_id)
   if not p or p.status=='COMPLETED' or p.status=='CANCELLED' then return false,'plan_not_open' end
   local d=params.decision
@@ -152,6 +157,7 @@ function M.check(w,actor,params)
   return true
 end
 function M.execute(w,request,actor,params)
+  if w.paused then return {ok=false,reason='world_paused'} end
   local ok,reason=M.check(w,actor,params); if not ok then return {ok=false,reason=reason} end
   local p=M.find(w,actor,params.plan_id); local d=params.decision
   local release=0; local r=p.reservation_id and w.ledger.res_by_id[p.reservation_id]
@@ -176,6 +182,7 @@ function M.execute(w,request,actor,params)
   return result
 end
 function M.advance(w,tick_events)
+  if w.paused then return end
   for _,actor in ipairs(w.agent_order) do
     for _,p in ipairs(w.agents[actor].active_plans or {}) do
       M.refresh(w,actor,p)
