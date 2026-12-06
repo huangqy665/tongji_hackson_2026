@@ -11,6 +11,7 @@ local function actor(a) return type(a)=='table' and a.id or a end
 local function enabled(w) return w.national_rail and w.national_rail.enabled~=false end
 local function choices(c)
   if c.status=='PROPOSED' then return {'approve','defer'} end
+  if c.status=='DEFERRED' then return {'approve'} end
   if c.status=='STOPPED' then return {'resume','defer','cancel'} end
   return {}
 end
@@ -25,8 +26,11 @@ local function equal(a,b)
   for k in pairs(b) do if a[k]==nil then return false end end
   return true
 end
+local function can_fund(w)
+  return L.get_available_balance(w,'national_treasury','money')>=9 and L.get_available_balance(w,'national_treasury','production_goods')>=4
+end
 local function policy(w,who,c,choice)
-  if who~='player_leader' and who~='ministry_finance' then return false,'unauthorized_actor' end
+  if who~='ministry_finance' then return false,'unauthorized_actor' end
   -- Existing fiscal office approval edges authorize this finite project only;
   -- no generic transfer permission is granted to its approving actor.
   local ministries=c.regions[1]=='industrial' and {'ministry_industry','ministry_agriculture'} or {'ministry_agriculture'}
@@ -113,17 +117,6 @@ end
 local function defer(w,c,reason)
   c.status='DEFERRED'; c.deferred_reason=reason; c.deferred_tick=w.tick
 end
-local function changed(before,after)
-  -- Keep the proposal's observation baseline across quiet days. Stocks and time
-  -- alone are not grounds for repeatedly reopening a deferred physical line.
-  for _,key in ipairs({'population','existing_transport_capacity','facility_output_base'}) do
-    for rid,value in pairs(before[key] or {}) do
-      local now=after[key][rid]
-      if now and now~=value and math.abs(now-value)>=math.abs(value)*0.25 then return true end
-    end
-  end
-  return false
-end
 local function current(s,line)
   return s.cases[(s.current_cases or {})[line.id] or line.id]
 end
@@ -139,7 +132,7 @@ end
 local function decide(w,request,who,ch,emit,c)
   local s=w.national_rail
   if w.paused or not enabled(w) then return no('frozen') end
-  if who~='player_leader' and who~='ministry_finance' then return no('unauthorized_actor') end
+  if who~='ministry_finance' then return no('unauthorized_actor') end
   if type(request)~='string' or #request==0 or #request>128 or request:find('%c')
     or L.external_request_error(w,request) then return no('invalid_request_id') end
   local old=s.requests[request]
@@ -149,7 +142,7 @@ local function decide(w,request,who,ch,emit,c)
   end
   if w.ledger.by_request_id[request] then return no('request_id_conflict') end
   local found=false; for _,v in ipairs(choices(c)) do if ch==v then found=true end end
-  if not found or (c.status=='PROPOSED' and s.clock>=c.deadline) then return no('decision_closed') end
+  if not found then return no('decision_closed') end
   local permitted,reason=policy(w,who,c,ch); if not permitted then return no(reason) end
   local first,sequence,proposed_money,proposed_material
   -- During this synchronous command only the two just-created, unpublished holds
@@ -189,19 +182,19 @@ local function decide(w,request,who,ch,emit,c)
   if not receipt.ok or receipt.idempotent_hit then rollback_new_holds(); return receipt.ok and no('request_id_conflict') or receipt end
   if ch=='defer' then
     if c.status=='PROPOSED' then defer(w,c,'regional_decision')
-    else c.deadline=s.clock+10; c.resume_after=s.clock+10 end
+    else c.resume_after=s.clock+10 end
   elseif ch=='cancel' then
     for _,id in ipairs({c.money,c.material}) do
       local h=w.ledger.res_by_id[id]
       if h and h.status=='LOCKED' then L.release_reservation(w,id) end
     end
     c.status='CANCELLED'; c.cancelled_tick=w.tick
-    announce(w,c,emit,'railway_cancelled','本段撤项，仅释放未支用的预留款和材料，运力保持原状。')
+    announce(w,c,emit,'railway_cancelled',string.format('本线撤项，完成%d/18有效施工日；仅释放本项目剩余预留，累计实付%d货币、消耗%d材料，运力保持原状。',c.days,c.stage*9,c.stage*4))
   elseif ch=='approve' then
     c.money=proposed_money; c.material=proposed_material; c.approver=who; c.status='BUILDING'; c.started_tick=w.tick
   else
     c.status='BUILDING'; c.approver=who
-    announce(w,c,emit,'railway_resumed','本段复工，预算和材料预留均已核验；原有进度继续累计，通车后提升运力。')
+    announce(w,c,emit,'railway_resumed',string.format('本线复工，9货币和4材料的项目预留已核验；已完成%d/18有效施工日，现有运力尚未增加。',c.days))
   end
   s.requests[request]={actor=who,choice=ch,status=c.status,case_id=c.id}
   return {ok=true,status=c.status,case_id=c.id}
@@ -211,20 +204,17 @@ function M.owns(w,id)
 end
 function M.command(w,cmd,emit)
   if type(cmd)~='table' or cmd.type~='national_event_decision' or not M.owns(w,cmd.case_id) then return nil end
-  if not V.keys(cmd,{type=true,case_id=true,choice_id=true,request_id=true}) then return no('unsupported_command_field') end
-  return decide(w,cmd.request_id,'player_leader',cmd.choice_id,emit,w.national_rail.cases[cmd.case_id])
+  return no('observational_event')
 end
 function M.candidates(w,who,list)
   who=actor(who); local s=w.national_rail
-  if not s or not enabled(w) or w.paused then return end
+  if not s or not enabled(w) or w.paused or who~='ministry_finance' then return end
   for _,id in ipairs(s.order) do
     local c=s.cases[id]
-    if c.status~='PROPOSED' or s.clock<c.deadline then
-      for _,ch in ipairs(choices(c)) do
-        if policy(w,who,c,ch) and (ch~='approve' or (L.get_available_balance(w,'national_treasury','money')>=9 and L.get_available_balance(w,'national_treasury','production_goods')>=4))
-          and (ch~='resume' or (s.clock>=(c.resume_after or 0) and holds(w,c))) then
-          list[#list+1]=candidate(c,ch)
-        end
+    for _,ch in ipairs(choices(c)) do
+      if policy(w,who,c,ch) and (ch~='approve' or can_fund(w))
+        and (ch~='resume' or (s.clock>=(c.resume_after or 0) and holds(w,c))) then
+        list[#list+1]=candidate(c,ch)
       end
     end
   end
@@ -237,9 +227,6 @@ function M.act(w,request,who,cand,emit)
   return decide(w,request,actor(who),p.choice_id,emit,c)
 end
 local function advance(w,s,c,emit)
-  if c.status=='PROPOSED' and s.clock>=c.deadline then
-    defer(w,c,'decision_expired')
-  end
   if c.status~='BUILDING' then return end
   local ok,why=policy(w,c.approver,c)
   if ok and not holds(w,c) then ok=false; why='project_reservation_unavailable' end
@@ -263,11 +250,13 @@ local function advance(w,s,c,emit)
     if ok then c.days=nextday end
   end
   if not ok then
-    c.status='STOPPED'; c.stop_reason=why; c.deadline=s.clock+10; c.resume_after=s.clock+7
-    announce(w,c,emit,'railway_stopped','区域干线因本线法令约束、预留核验或结算失败停建；失败结算未扣账，既有预留保留。本线两端预期运能尚未实现；条件恢复且冷却7日后可复工，也可暂缓或撤项释放剩余预留。')
+    c.status='STOPPED'; c.stop_reason=why; c.resume_after=s.clock+7
+    announce(w,c,emit,'railway_stopped',string.format('本线因法令约束、预留核验或结算失败停建；已完成%d/18有效施工日，累计实付%d货币、消耗%d材料。失败结算未扣账，现有运力尚未增加。',c.days,c.stage*9,c.stage*4))
   elseif c.days==18 then
     c.status='OPEN'; c.opened_tick=w.tick
-    announce(w,c,emit,'railway_opened','本线通车：9货币和4材料已真实结算；本线原料及粮运上限提升，新增成交仍取决于实际供需与付款。',result.ledger_entry.id)
+    local raw=c.regions[1]=='industrial' and '本线原料运输上限由0.8升至1.6。' or
+      '工业区至行政商业区的原料运输上限在两段均通车后由0.8升至1.6。'
+    announce(w,c,emit,'railway_opened','本线完成18有效施工日并通车：实付工人6、承包方3货币，消耗材料4；本线粮运上限由1.2升至2.4。'..raw..'实际成交仍取决于供需与付款。',result.ledger_entry.id)
   end
 end
 function M.step(w,emit)
@@ -277,16 +266,21 @@ function M.step(w,emit)
   s.last_tick=w.tick; s.clock=s.clock+1
   for _,line in ipairs(lines) do
     local c=current(s,line)
-    if s.clock>=7 and (not c or c.status=='DEFERRED') then
+    if s.clock>=7 and not c then
       local data=study(w,line)
-      if data and (not c or changed(c.study,data)) then
-        local serial=c and (c.serial or 1)+1 or 1
-        local id=serial==1 and line.id or line.id..':case:'..serial
+      if data then
+        local serial=1
+        local id=line.id
         c={id=id,line_id=line.id,serial=serial,name=line.name,regions=V.copy(line.regions),study=data,status='PROPOSED',
-          days=0,stage=0,deadline=s.clock+10,segments={{from=line.regions[1],to=line.regions[2],days=18,status='PENDING'}}}
+          days=0,stage=0,segments={{from=line.regions[1],to=line.regions[2],days=18,status='PENDING'}}}
         s.cases[c.id]=c; s.order[#s.order+1]=c.id
         s.current_cases=s.current_cases or {}; s.current_cases[line.id]=c.id
-        announce(w,c,emit,'railway_proposed','两端生产和粮运具备干线建设依据。预计改善本线运输，需9国库货币、4材料和18有效施工日；10日未决定自动暂缓。')
+        -- An internal study neither reserves funds nor creates a leadership task.
+        -- Notify the authorized institution on its existing scheduler channel once.
+        -- A study does not spend money or publish a briefing.
+        if can_fund(w) and policy(w,'ministry_finance',c,'approve') then
+          w.pending_wakeups.ministry_finance=true
+        end
       end
     elseif c then advance(w,s,c,emit) end
   end
@@ -298,7 +292,9 @@ function M.view(w,viewer)
   for _,id in ipairs(s.order) do
     local c=s.cases[id]; local options={}
     for _,cand in ipairs(out.candidates) do if cand.params.case_id==id then options[#options+1]={choice_id=cand.params.choice_id,label=cand.label} end end
-    out.cases[#out.cases+1]={case_id=id,status=c.status,affected_regions=V.copy(c.regions),evidence=evidence(w,c),choices=options}
+    if actor(viewer)=='ministry_finance' or c.public_row then
+      out.cases[#out.cases+1]={case_id=id,status=c.status,affected_regions=V.copy(c.regions),evidence=evidence(w,c),choices=options}
+    end
   end
   return out
 end
@@ -320,6 +316,8 @@ end
 function M.public_evidence(w,row)
   if type(row)~='table' or not M.owns(w,row.incident_id) then return end
   local c=w.national_rail.cases[row.incident_id]; local r=c.public_row
+  local statuses={railway_stopped='STOPPED',railway_resumed='BUILDING',railway_cancelled='CANCELLED',railway_opened='OPEN'}
+  if statuses[row.kind]~=c.status then return end
   if not r or c.published_status~=c.status or row.family~='national_railway' or row.audience~='leadership' then return end
   for _,k in ipairs({'kind','summary','affected_regions','ledger_id','cause_event_id','evidence'}) do if not equal(row[k],r[k]) then return end end
   local line
@@ -352,6 +350,6 @@ function M.public_evidence(w,row)
   local safe=evidence(w,c)
   safe.study={observed_tick=c.study.observed_tick,population=V.copy(c.study.population),existing_transport_capacity=V.copy(c.study.existing_transport_capacity)}
   safe.segments={{from=c.regions[1],to=c.regions[2],days=18,status=c.segments[1].status}}
-  return {status=c.status,stage=c.id..':'..c.status..':'..c.revision,assessment=c.status=='OPEN' and 'observed' or 'expected',severity='development',evidence=safe}
+  return {status=c.status,stage=c.id..':'..c.status..':'..c.revision,assessment='observed',severity='development',evidence=safe}
 end
 return M

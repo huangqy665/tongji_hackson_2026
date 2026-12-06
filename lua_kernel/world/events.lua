@@ -44,6 +44,7 @@ function M.after_day(w,events,phase)
   w.world_events.pending={}
 end
 function M.act(w,r,a,c)
+  if (type(a)=='table' and a.id or a)=='player_leader' then return {ok=false,reason='event_is_informational'} end
   local reason = Ledger.external_request_error(w,r)
   if reason then
     return {ok=false,reason=reason == "reserved_event_request_id" and "invalid_event_request_id" or reason}
@@ -51,11 +52,10 @@ function M.act(w,r,a,c)
   return require('world.event_runtime').act(w,r,a,c,emitter(w))
 end
 function M.player_command(w,c)
-  if w.paused then return {ok=false,reason='world_paused'} end
-  local national=c.type=='national_event_decision'
-  if national and not require('world.national_briefing').validate_command(c) then
-    return {ok=false,reason='invalid_national_command'}
+  if type(c)=='table' and c.type=='national_event_decision' then
+    return {ok=false,reason='event_is_informational'}
   end
+  if w.paused then return {ok=false,reason='world_paused'} end
   if type(c.case_id)~='string' or #c.case_id>128 or type(c.request_id)~='string' or #c.request_id<1 or #c.request_id>128
     or c.request_id:find('%c') or c.request_id:sub(1,4)=='evt:' then return {ok=false,reason='invalid_case_request'} end
   local reason = Ledger.external_request_error(w,c.request_id)
@@ -68,10 +68,7 @@ function M.player_command(w,c)
     local res=copy(cached.result);res.idempotent_hit=true;return res
   end
   local runtime=require('world.event_runtime')
-  if national and type(runtime.national_command)~='function' then return {ok=false,reason='national_runtime_unavailable'} end
-  -- Runtime rechecks fixed choice, case state, active decrees and available funds
-  -- at execution (including resume), and commits atomically before publishing.
-  local r=(national and runtime.national_command or runtime.command)(w,c,emitter(w))
+  local r=runtime.command(w,c,emitter(w))
   if not r.ok then return r end
   -- The player gets proof of the order. The underlying private batch and its
   -- reservation are only exposed by the issuer / a completed audit.

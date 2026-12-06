@@ -6,6 +6,26 @@ local function copy(v)
   if type(v)~='table' then return v end
   local r={}; for k,x in pairs(v) do r[k]=copy(x) end; return r
 end
+-- Strip retired decision invitations from both new and saved public rows.
+-- Family/title/IDs, regional scope and verified evidence stay authoritative.
+local function informational(row)
+  local out=copy(row)
+  if not out then return end
+  local removals={
+    '；领导可拨粮或暂缓，三日等候期后财政部依法尝试',
+    '；10日未决定自动暂缓',
+    '；条件恢复且冷却7日后可复工，也可暂缓或撤项释放剩余预留',
+    '可观察、协调或通过原欠薪通道补薪。',
+    '；可向本区运营账户一次拨款15，拨后可用国库资金至少保留20'
+  }
+  for _,text in ipairs(removals) do
+    local first,last=string.find(out.summary or '',text,1,true)
+    if first then out.summary=out.summary:sub(1,first-1)..out.summary:sub(last+1) end
+  end
+  out.choices=nil; out.candidates=nil; out.action_items=nil
+  if out.evidence then out.evidence.leader_wait_days=nil end
+  return out
+end
 local function array(t)
   if #t==0 then setmetatable(t,{__index={__is_array=true}}) end
   return t
@@ -66,7 +86,7 @@ function M.register(w,e,wake_ids,token)
       if r.id==e.ledger_id and r.status=='COMMITTED' and r.visibility=='public' then out.ledger_id=r.id; break end
     end
   end
-  s.accepted[e.id]=out
+  s.accepted[e.id]=informational(out)
   s.admitted[e.incident_id]=s.admitted[e.incident_id] or {}
   s.admitted[e.incident_id][e.family]=true
 end
@@ -75,7 +95,7 @@ function M.project(w,e,viewer)
   if Evidence.is_public(e.family) or s.public_rows[e.id] or s.accepted[e.id] then
     local public=s.accepted[e.id]
     if public and s.enabled and not s.disabled_families[public.family] and M.in_scope(w,public,viewer) then
-      return copy(public)
+      return informational(public)
     end
     return nil
   end
@@ -112,42 +132,17 @@ end
 function M.report(w)
   local news=M.filter(w,w.world_events.feed,'player_leader')
   local recent={}; for i=math.max(1,#news-49),#news do recent[#recent+1]=news[i] end
-  local items={}; local runtime=require('world.event_runtime')
-  -- Runtime owns fixed choices and legality. Only accepted incidents enter this view.
-  if type(runtime.national_views)=='function' then
-    local views=runtime.national_views(w) or {}
-    for _,item in ipairs(views.action_items or {}) do
-      local admitted=false
-      local s=state(w)
-      for family in pairs(s.admitted[item.case_id] or {}) do
-        if s.enabled and not s.disabled_families[family] then admitted=true end
-      end
-      if admitted and type(item.choices)=='table' then
-        local choices={}
-        for _,c in ipairs(item.choices) do
-          if type(c.choice_id)=='string' and type(c.label)=='string' then choices[#choices+1]={choice_id=c.choice_id,label=c.label} end
-        end
-        items[#items+1]={case_id=item.case_id,choices=array(choices)}
-      end
-    end
-  end
   local calendar={}
   for i=#w.events,1,-1 do local e=w.events[i]
     if (e.type=='monthly_report' or e.type=='annual_budget') and not e.family then
       table.insert(calendar,1,copy(e)); if #calendar>=26 then break end
     end
   end
-  return {news=array(recent),governance_calendar=array(calendar),action_items=array(items),tick=w.tick,
-    decision_runtime_available=type(runtime.national_command)=='function',
-    evidence_note='observed 为已核验的当期地区聚合；expected 为有据预期，不代表效果已经实现。签报及付费核查仍走原有专门入口。'}
+  return {news=array(recent),governance_calendar=array(calendar),action_items=array({}),tick=w.tick,
+    decision_runtime_available=false,
+    evidence_note='observed 为已核验的当期地区聚合；expected 为有据预期，不代表效果已经实现。'}
 end
 function M.validate_command(c)
-  local allowed={type=true,case_id=true,choice_id=true,request_id=true}
-  if type(c)~='table' or c.type~='national_event_decision' then return false end
-  for k in pairs(c) do if not allowed[k] then return false end end
-  for _,k in ipairs({'case_id','choice_id','request_id'}) do
-    if type(c[k])~='string' or #c[k]<1 or #c[k]>128 or c[k]:find('%c') then return false end
-  end
-  return c.request_id:sub(1,4)~='evt:'
+  return false -- Retired player event protocol; ordinary governance is separate.
 end
 return M

@@ -1,7 +1,5 @@
 -- Call init before simulation, step AFTER payroll and welfare, once per day.
 -- Observations are incremental committed receipts, never reports or balances.
-local L = require('ledger.ledger')
-local A = require('governance.authority')
 local M = {}
 local sectors = {
   {account='soe_enterprise', region='industrial', facility='fac_state_factory'},
@@ -104,6 +102,7 @@ local function announce(c,emit,kind)
     incident_id=c.case_id,summary=c.summary,evidence=copy(c.evidence),ledger_id=c.ledger_id,cause_event_id=c.opening_event},
     {'player_leader','ministry_finance','central_finance_comm'}); if not c.opening_event and row then c.opening_event=type(row)=='table' and row.id or row end end
 end
+-- A tax trend reports realized operations. Ordinary budgets retain their own receipts.
 function M.step(w,emit)
   M.init(w); local s=w.national_fiscal
   if w.paused or w.tick==s.last_tick then return end
@@ -124,9 +123,6 @@ function M.step(w,emit)
     if e.tick<=w.tick then observe(w,s.bucket,e) else s.complete=false end
   end
   s.cursor=#w.ledger.entries; s.bucket.last=s.cursor
-  for _,c in ipairs(s.cases) do
-    if c.status=='OPEN' and w.tick>c.expires_tick then c.status='EXPIRED' end
-  end
   if w.tick%30~=0 then return end
   for _,sec in ipairs(sectors) do
     local rid=sec.region
@@ -148,10 +144,16 @@ function M.step(w,emit)
       local c={case_id='national_fiscal_'..rid..'_'..s.serial,
         status=crisis and 'OPEN' or 'MILESTONE',
         family=crisis and 'national_fiscal_crisis' or 'national_market_expansion',
-        affected_regions={rid},opened_tick=w.tick,expires_tick=w.tick+29,
-        history=copy(state.history),
-        summary=names[rid]..(crisis and '税收持续衰退：连续三个月营业收款和实缴税款较本区两个基期月下降至少三成；可向本区运营账户一次拨款15，拨后可用国库资金至少保留20。'
-          or '市场持续扩张：连续三个月正规营业收款和实缴税款较本区两个基期月增长至少三成；持续观察，无附加奖励。')}
+        affected_regions={rid},opened_tick=w.tick,
+        history=copy(state.history)}
+      local baseline=c.history[1].regions[rid]
+      local second=c.history[2].regions[rid]
+      local current=c.history[5].regions[rid]
+      local revenue=(baseline.revenue+second.revenue)/2
+      local tax=(baseline.tax+second.tax)/2
+      c.summary=string.format('%s%s：连续三个月营业收款和实缴税款较本区两个基期月%s至少三成；基期月均→当期营业收款%.2f→%.2f，实缴税款%.2f→%.2f。',
+        names[rid],crisis and '税收持续衰退' or '市场持续扩张',crisis and '下降' or '增长',
+        revenue,current.revenue,tax,current.tax)
       c.evidence={regions={[rid]={months={}}},baseline_months=2,change_months=3,units='账本货币单位'}
       for i,b in ipairs(c.history) do
         local r=b.regions[rid]
@@ -205,127 +207,31 @@ function M.public_evidence(w,row)
   if not c or row.family~=c.family or row.audience~='leadership' or
     type(row.affected_regions)~='table' or #row.affected_regions~=1 or
     row.affected_regions[1]~=c.affected_regions[1] then return end
-  local kinds={OPEN='stabilization_proposed',MILESTONE='sustained_market_growth',
-    FUNDED='stabilization_paid',RETAINED='treasury_retained'}
+  local kinds={OPEN='stabilization_proposed',MILESTONE='sustained_market_growth'}
   if not kinds[c.status] or row.kind~=kinds[c.status] or row.ledger_id~=c.ledger_id then return end
   for k in pairs(row.affected_regions) do if k~=1 then return end end
-  if c.status=='OPEN' and (w.tick>c.expires_tick or w.national_fiscal.last_tick~=w.tick) then return end
   local evidence=verified(w,c)
   if not evidence then return end
-  if c.status=='FUNDED' then
-    local receipt
-    for _,e in ipairs(w.ledger.entries) do if e.id==c.ledger_id then receipt=e end end
-    local sec
-    for _,v in ipairs(sectors) do if v.region==c.affected_regions[1] then sec=v end end
-    if not receipt or receipt.status~='COMMITTED' or receipt.actor~='player_leader' or
-      receipt.type~='national_fiscal_transfer' or receipt.authority_ref~='national_event_decision' or
-      not receipt.request_id or w.ledger.by_request_id[receipt.request_id]~=receipt or
-      #(receipt.transfers or {})~=1 or
-      #((receipt.scope or {}).regions or {})~=1 or receipt.scope.regions[1]~=c.affected_regions[1] or
-      (receipt.conditions or {}).family~=c.family or not receipt.conditions.non_operating then return end
-    local req=w.national_fiscal.requests[receipt.request_id]
-    local t=receipt.transfers[1]
-    if not req or req.case_id~=c.case_id or req.choice_id~='stabilize' or
-      t.from~='national_treasury' or t.to~=sec.account or t.resource~='money' or t.amount~=15 then return end
-    evidence.stabilization_paid=15
-  elseif c.status=='RETAINED' then
-    local found=false
-    for _,req in pairs(w.national_fiscal.requests) do
-      if req.case_id==c.case_id and req.choice_id=='retain' and req.result.ok then found=true end
-    end
-    if not found then return end
-  end
   return {status=c.status,stage=c.case_id..':'..c.status,assessment='observed',
     severity=c.family=='national_fiscal_crisis' and 'major' or 'development',evidence=evidence}
 end
-local function eligible(w,c)
-  if w.tick>c.expires_tick or c.status~='OPEN' then return false,'case_closed_or_expired' end
-  local s=w.national_fiscal
-  if s.last_tick~=w.tick or not s.complete or s.bucket.regions[c.affected_regions[1]].invalid then return false,'incomplete_observation' end
-  if not verified(w,c) then return false,'evidence_changed' end
-  local down=signals(s.regions[c.affected_regions[1]].history)
-  local hit={}; for _,r in ipairs(down) do hit[r]=true end
-  local allocations,transfers={},{}
-  for i=1,1 do
-    local region=c.affected_regions[i]; if not hit[region] then return false,'evidence_changed' end
-    for _,sec in ipairs(sectors) do if sec.region==region then
-      if not mapped(w,sec) then return false,'region_mapping_changed' end
-      allocations[sec.account]=15
-      transfers[#transfers+1]={from='national_treasury',to=sec.account,resource='money',amount=15}
-    end end
-  end
-  -- Only this appropriated case can be paid, once. Unrelated audit or rail
-  -- spending does not prohibit relief: those receipts have a different purpose.
-  -- Available cash already excludes every live reservation. Keep 20 in reserve.
-  if L.get_available_balance(w,'national_treasury','money')<35 then return false,'insufficient_free_treasury' end
-  for _,actor in ipairs({'player_leader'}) do
-    for _,t in ipairs(transfers) do
-      local ok,why=A.check_permission(w,actor,'budget_allocation',t.to)
-      if not ok then return false,why end
-      ok,why=A.check_permission(w,actor,'resource_transfer',t.to)
-      if not ok then return false,why end
-      ok,why=A.check_hard_constraints(w,{actor_id=actor,action_type='budget_allocation',
-        target_id=t.to,receiver=t.to,region_id=homes[t.to],from='national_treasury',fiscal_spend=15,allocations=allocations})
-      if not ok then return false,why end
-      ok,why=A.check_hard_constraints(w,{actor_id=actor,action_type='resource_transfer',
-        target_id=t.to,receiver=t.to,region_id=homes[t.to],from='national_treasury',to=t.to,resource='money',amount=15,
-        fiscal_spend=15,allocations=allocations})
-      if not ok then return false,why end
-    end
-  end
-  return true,transfers
-end
+-- There was no institutional stabilization candidate here. Do not turn the
+-- removed player-only grant into a new institutional spending power.
 function M.command(w,cmd,emit)
-  if type(cmd)~='table' or cmd.type~='national_event_decision' then return nil end
-  local s=w.national_fiscal; if not s then return nil end
-  local c; for _,x in ipairs(s.cases) do if x.case_id==cmd.case_id then c=x end end
-  if not c then return nil end
-  if cmd.actor_id and cmd.actor_id~='player_leader' or cmd.actor and cmd.actor~='player_leader' then return no('leader_required') end
-  local id=cmd.request_id
-  if type(id)~='string' or #id==0 or #id>128 or id:find('%c') or L.external_request_error(w,id) then return no('invalid_request_id') end
-  if cmd.choice_id~='stabilize' and cmd.choice_id~='retain' then return no('invalid_choice') end
-  local old=s.requests[id]
-  if old then
-    if old.case_id~=c.case_id or old.choice_id~=cmd.choice_id then return no('request_id_conflict') end
-    return copy(old.result)
-  end
-  if w.ledger.by_request_id[id] then return no('request_id_conflict') end
-  -- Desktop owns the queue; this module never stores pre-authorized transfers.
-  if w.paused then return no('paused_retry_after_resume') end
-  if c.status~='OPEN' or w.tick>c.expires_tick then return no('case_closed_or_expired') end
-  local result={ok=true,retained=true}
-  if cmd.choice_id=='stabilize' then
-    local ok,tr=eligible(w,c); if not ok then return no(tr) end
-    result=L.commit_atomic(w,{request_id=id,actor='player_leader',target='national_treasury',
-      type='national_fiscal_transfer',method='authorized_admin',authority_ref='national_event_decision',
-      cause_event_id=c.opening_event,conditions={family=c.family,non_operating=true},
-      transfers=tr,visibility='public',scope={regions=copy(c.affected_regions)},summary=names[c.affected_regions[1]]..'财政稳定拨款15；非营业收入、非工资。'})
-    if not result.ok then return result end
-    c.ledger_id=result.ledger_entry.id; c.status='FUNDED'
-    c.summary=names[c.affected_regions[1]]..'财政稳定拨款15已到账；使用未锁国库现金，不计营业收入、税基或工资。'
-  else
-    c.status='RETAINED'; c.summary=names[c.affected_regions[1]]..'税收持续衰退案件已决定保留国库资金。'
-  end
-  s.requests[id]={case_id=c.case_id,choice_id=cmd.choice_id,result=copy(result)}
-  announce(c,emit,c.status=='FUNDED' and 'stabilization_paid' or 'treasury_retained')
-  return copy(result)
+  if type(cmd)~='table' or cmd.type~='national_event_decision' or not findcase(w,cmd.case_id) then return nil end
+  return no('observational_event')
 end
 function M.view(w,actor)
   local out={cases={}}
   if actor~='player_leader' and actor~='ministry_finance' and actor~='central_finance_comm' then return out end
   for _,c in ipairs((w.national_fiscal or {}).cases or {}) do
-    local v=copy(c); v.history=nil; v.choices={}
-    if not w.paused and c.status=='OPEN' and w.tick<=c.expires_tick then
-      local ok,why=eligible(w,c)
-      v.choices={{choice_id='retain',label='保留国库资金'},
-        {choice_id='stabilize',label=names[c.affected_regions[1]]..'稳定拨款15',enabled=ok,reason=not ok and why or nil}}
-    end
-    out.cases[#out.cases+1]=v
+    out.cases[#out.cases+1]={case_id=c.case_id,family=c.family,status=c.status,
+      affected_regions=copy(c.affected_regions),summary=c.summary,evidence=copy(c.evidence),ledger_id=c.ledger_id}
   end
   return out
 end
 function M.candidates(w,actor,list) return list or {} end
 function M.act(w,request,actor,candidate,emit)
-  return no('national_leader_command_required')
+  return no('observational_event')
 end
 return M
